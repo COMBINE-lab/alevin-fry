@@ -43,6 +43,28 @@ barcodes are decided):
 
 * ``--expect-cells <ncells>``: This option uses the provided <ncells> as a hint, and tries to choose a robust cutoff around this value.  The functionality of this option corresponds, approximately to what you would get from passing the flag ``--soloCellFilter <ncells> 0.99 10`` to `STARsolo <https://github.com/alexdobin/STAR/blob/master/docs/STARsolo.md>`_.
 
+Expected orientation for 10x Gene Expression
+--------------------------------------------
+
+The orientation is relative to the indexed reference and depends on both
+the assay and the mapping settings. For reads mapped with Salmon alevin
+using ``-l ISR``, use the following settings:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Assay
+     - Permit-list orientation
+   * - 10x Chromium 3' Gene Expression
+     - ``--expected-ori fw``
+   * - 10x Chromium 5' Gene Expression v2
+     - ``--expected-ori rc``
+
+For 5' v2, keep ``-l ISR`` for the mapping step and select ``rc`` when
+generating the permit list. If you use a different mapper or library
+setting, check how it encodes alignment orientation before applying
+this table.
+
 Correction options
 ------------------
 
