@@ -60,8 +60,8 @@ using ``-l ISR``, use the following settings:
    * - 10x Chromium 5' Gene Expression v2
      - ``--expected-ori rc``
 
-For 5' v2, keep ``-l ISR`` for the mapping step and select ``rc`` when
-generating the permit list. If you use a different mapper or library
+For 5' v2, keep ``-l ISR`` for the mapping step and select ``--expected-ori rc``
+(or its short form, ``-d rc``) when generating the permit list. If you use a different mapper or library
 setting, check how it encodes alignment orientation before applying
 this table.
 
