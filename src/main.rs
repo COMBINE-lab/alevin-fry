@@ -15,7 +15,7 @@ use clap::{
         ArgGroup, IntoResettable, PossibleValue, PossibleValuesParser, TypedValueParser,
         ValueParser,
     },
-    crate_authors, crate_version, value_parser,
+    crate_authors, crate_version, parser::ValueSource, value_parser,
 };
 use itertools::Itertools;
 use mimalloc::MiMalloc;
@@ -335,7 +335,7 @@ fn main() -> anyhow::Result<()> {
     .arg(arg!(--"large-graph-thresh" <NVERT> "the order (number of nodes) of a PUG above which the alternative resolution strategy will be applied")
         .value_parser(value_parser!(usize))
         .hide(true))
-    .arg(arg!(--"small-thresh" <SMALLTHRESH> "cells with fewer than this many reads are resolved by a fast path that applies cr-like (winner-take-all) semantics regardless of --resolution; pass 0 to resolve every cell with the requested strategy")
+    .arg(arg!(--"small-thresh" <SMALLTHRESH> "cells with fewer than this many reads are resolved by a fast path that applies cr-like (winner-take-all) semantics regardless of --resolution; pass 0 to resolve every cell with the requested strategy; ignored when cr-like UMI correction is enabled")
         .value_parser(value_parser!(usize))
         .default_value("100"))
     // Multi-sample output option (for multi-barcode RAD files)
@@ -732,6 +732,7 @@ fn main() -> anyhow::Result<()> {
         let tg_map: &PathBuf = t.get_one("tg-map").unwrap();
         let resolution = *t.get_one::<ResolutionStrategy>("resolution").unwrap();
         let small_thresh = *t.get_one("small-thresh").unwrap();
+        let small_thresh_explicit = t.value_source("small-thresh") == Some(ValueSource::CommandLine);
         let filter_list: Option<&PathBuf> = t.get_one("quant-subset");
         // Both defaults depend on the strategy, so they are taken from the parsed
         // value. clap's `default_value_ifs` compared the text as typed, so a
@@ -868,6 +869,7 @@ fn main() -> anyhow::Result<()> {
             .probe_mtx(probe_mtx)
             .sa_model(sa_model)
             .small_thresh(small_thresh)
+            .small_thresh_explicit(small_thresh_explicit)
             .large_graph_thresh(large_graph_thresh)
             .filter_list(filter_list)
             .pug_exact_umi(pug_exact_umi)

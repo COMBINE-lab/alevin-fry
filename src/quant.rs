@@ -1999,16 +1999,22 @@ where
     let large_graph_thresh = quant_opts.large_graph_thresh;
     let filter_list = quant_opts.filter_list;
     let log = quant_opts.log;
-    // The tiny-cell fast-path override above changes a user-visible flag; announce it
-    // (mirroring the sa-model reset log) so --small-thresh is not silently ignored
-    // when the cr-like UMI correction is on.
+    // Warn only when the caller's explicit nonzero threshold is overridden.
     if crlike_umi_edit > 0 && quant_opts.small_thresh != 0 {
-        info!(
-            log,
-            "cr-like UMI correction (--umi-edit-dist {}) is enabled, so the tiny-cell fast path (--small-thresh {}) is disabled (threshold forced to 0); every cell is resolved by the corrected cr-like resolver.",
-            crlike_umi_edit,
-            quant_opts.small_thresh
-        );
+        if quant_opts.small_thresh_explicit {
+            warn!(
+                log,
+                "Ignoring explicitly requested --small-thresh {} because cr-like UMI correction (--umi-edit-dist {}) requires the full resolver.",
+                quant_opts.small_thresh,
+                crlike_umi_edit
+            );
+        } else {
+            info!(
+                log,
+                "Cr-like UMI correction (--umi-edit-dist {}) disables the default tiny-cell fast path.",
+                crlike_umi_edit
+            );
+        }
     }
     let num_threads = quant_opts.num_threads;
     let num_bootstraps = quant_opts.num_bootstraps;

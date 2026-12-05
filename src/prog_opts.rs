@@ -53,6 +53,9 @@ pub struct QuantOpts<'a, 'b, 'c, 'd, 'e, 'f, 'g> {
     pub crlike_umi_edit: u32,
     pub sa_model: SplicedAmbiguityModel,
     pub small_thresh: usize,
+    #[builder(default = false)]
+    #[serde(skip_serializing)]
+    pub small_thresh_explicit: bool,
     pub large_graph_thresh: usize,
     pub filter_list: Option<&'d PathBuf>,
     pub cmdline: &'e str,
