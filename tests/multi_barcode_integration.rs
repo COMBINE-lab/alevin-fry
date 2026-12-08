@@ -2826,11 +2826,7 @@ fn small_threshold_diagnostic_distinguishes_default_from_explicit() {
             ),
             ("disabled", Some("0"), ""),
         ] {
-            let out = fx
-                .input_dir
-                .parent()
-                .unwrap()
-                .join(format!("{sub}_{name}"));
+            let out = fx.input_dir.parent().unwrap().join(format!("{sub}_{name}"));
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_alevin-fry"));
             command
                 .args([sub, "-i"])
@@ -2848,7 +2844,10 @@ fn small_threshold_diagnostic_distinguishes_default_from_explicit() {
             assert!(output.status.success(), "{sub} {name}: {stderr}");
             if expected.is_empty() {
                 assert!(!stderr.contains("default tiny-cell fast path"), "{stderr}");
-                assert!(!stderr.contains("Ignoring explicitly requested"), "{stderr}");
+                assert!(
+                    !stderr.contains("Ignoring explicitly requested"),
+                    "{stderr}"
+                );
             } else {
                 assert!(stderr.contains(expected), "{sub} {name}: {stderr}");
             }

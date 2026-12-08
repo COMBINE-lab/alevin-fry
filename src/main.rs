@@ -15,7 +15,9 @@ use clap::{
         ArgGroup, IntoResettable, PossibleValue, PossibleValuesParser, TypedValueParser,
         ValueParser,
     },
-    crate_authors, crate_version, parser::ValueSource, value_parser,
+    crate_authors, crate_version,
+    parser::ValueSource,
+    value_parser,
 };
 use itertools::Itertools;
 use mimalloc::MiMalloc;
@@ -732,7 +734,8 @@ fn main() -> anyhow::Result<()> {
         let tg_map: &PathBuf = t.get_one("tg-map").unwrap();
         let resolution = *t.get_one::<ResolutionStrategy>("resolution").unwrap();
         let small_thresh = *t.get_one("small-thresh").unwrap();
-        let small_thresh_explicit = t.value_source("small-thresh") == Some(ValueSource::CommandLine);
+        let small_thresh_explicit =
+            t.value_source("small-thresh") == Some(ValueSource::CommandLine);
         let filter_list: Option<&PathBuf> = t.get_one("quant-subset");
         // Both defaults depend on the strategy, so they are taken from the parsed
         // value. clap's `default_value_ifs` compared the text as typed, so a
