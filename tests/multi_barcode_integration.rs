@@ -2813,6 +2813,51 @@ fn resolution_ignores_case() {
     }
 }
 
+#[test]
+fn small_threshold_diagnostic_distinguishes_default_from_explicit() {
+    let fx = build_flex_fixture();
+    for sub in ["quant", "quant-probe"] {
+        for (name, threshold, expected) in [
+            ("default", None, "disables the default tiny-cell fast path"),
+            (
+                "explicit",
+                Some("100"),
+                "Ignoring explicitly requested --small-thresh 100",
+            ),
+            ("disabled", Some("0"), ""),
+        ] {
+            let out = fx.input_dir.parent().unwrap().join(format!("{sub}_{name}"));
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_alevin-fry"));
+            command
+                .args([sub, "-i"])
+                .arg(&fx.input_dir)
+                .arg("-m")
+                .arg(&fx.tg_map)
+                .arg("-o")
+                .arg(&out)
+                .args(["-t", "2", "-r", "cr-like", "--umi-edit-dist", "1"]);
+            if let Some(value) = threshold {
+                command.args(["--small-thresh", value]);
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{sub} {name}: {stderr}");
+            if expected.is_empty() {
+                assert!(!stderr.contains("default tiny-cell fast path"), "{stderr}");
+                assert!(
+                    !stderr.contains("Ignoring explicitly requested"),
+                    "{stderr}"
+                );
+            } else {
+                assert!(stderr.contains(expected), "{sub} {name}: {stderr}");
+            }
+            let json: serde_json::Value =
+                serde_json::from_reader(File::open(out.join("quant.json")).unwrap()).unwrap();
+            assert_eq!(json["num_tiny_cell_resolved"], 0, "{sub} {name}");
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // Ties between probes of one gene
 // -----------------------------------------------------------------------
