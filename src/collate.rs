@@ -2108,42 +2108,72 @@ where
 
     // cell_bc_len is passed in from the caller (extracted from the RAD file tags)
 
-    for (sample_idx, _entry) in sample_entries.iter().enumerate() {
+    for (sample_idx, entry) in sample_entries.iter().enumerate() {
         let sample_name = &sample_names[sample_idx];
         let sample_dir = parent.join(format!("sample_{}", sample_name));
 
         let freq_path = sample_dir.join("permit_freq.bin");
-        if freq_path.exists() {
-            let freq_file = File::open(&freq_path)?;
-            let mut freq_reader = BufReader::new(freq_file);
-            // Read header: version (u64) + bc_len (u64)
-            let mut hdr_buf = [0u8; 16];
-            freq_reader.read_exact(&mut hdr_buf)?;
-            let _bc_len_from_file = hdr_buf.pread::<u64>(8).unwrap_or(16) as u32;
-            let freq_map: HashMap<u64, u64> = bincode::deserialize_from(freq_reader)
-                .map_err(|e| anyhow!("couldn't deserialize {}: {}", freq_path.display(), e))?;
-
-            let valid_bcs: Vec<u64> = freq_map.keys().copied().collect();
-            if valid_bcs.is_empty() {
-                debug!(log, "Sample '{}': no retained cell barcodes", sample_name);
-            } else {
-                info!(
-                    log,
-                    "Sample '{}': {} valid cell barcodes from permit_freq.bin",
-                    sample_name,
-                    valid_bcs.len().to_formatted_string(&Locale::en),
-                );
+        let has_cells = entry["num_cells"].as_u64().unwrap_or(0) > 0;
+        let read_context = || {
+            format!(
+                "could not read {} for sample '{}'. Rerun alevin-fry generate-permit-list",
+                freq_path.display(),
+                sample_name
+            )
+        };
+        let freq_file = match File::open(&freq_path) {
+            Ok(file) => file,
+            // The producer intentionally omits files for unused plate wells.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !has_cells => {
+                debug!(log, "Sample '{}': no permit freq (no reads)", sample_name);
+                per_sample_valid_bcs.push(Vec::new());
+                continue;
             }
-
-            for (bc, freq) in &freq_map {
-                all_cell_freqs.push((*bc, *freq, sample_idx));
-            }
-
-            per_sample_valid_bcs.push(valid_bcs);
-        } else {
-            debug!(log, "Sample '{}': no permit freq (no reads)", sample_name);
-            per_sample_valid_bcs.push(Vec::new());
+            Err(e) => return Err(e).with_context(read_context),
+        };
+        let mut freq_reader = BufReader::new(freq_file);
+        // The header contains the format version followed by the barcode length.
+        let mut hdr_buf = [0u8; 16];
+        freq_reader
+            .read_exact(&mut hdr_buf)
+            .with_context(read_context)?;
+        let freq_version = hdr_buf.pread::<u64>(0).with_context(read_context)?;
+        if freq_version > afconst::PERMIT_FILE_VER {
+            return Err(anyhow!(
+                "{}: permit frequency version {} exceeds the supported version {}",
+                read_context(),
+                freq_version,
+                afconst::PERMIT_FILE_VER
+            ));
         }
+        let freq_map: HashMap<u64, u64> =
+            bincode::deserialize_from(freq_reader).with_context(read_context)?;
+
+        let valid_bcs: Vec<u64> = freq_map.keys().copied().collect();
+        if valid_bcs.is_empty() {
+            if has_cells {
+                return Err(anyhow!("{}: no retained cell barcodes", read_context()));
+            }
+            debug!(log, "Sample '{}': no retained cell barcodes", sample_name);
+        } else {
+            info!(
+                log,
+                "Sample '{}': {} valid cell barcodes from permit_freq.bin",
+                sample_name,
+                valid_bcs.len().to_formatted_string(&Locale::en),
+            );
+        }
+        for (bc, freq) in freq_map {
+            all_cell_freqs.push((bc, freq, sample_idx));
+        }
+        per_sample_valid_bcs.push(valid_bcs);
+    }
+
+    if all_cell_freqs.is_empty() {
+        return Err(anyhow!(
+            "no retained cell barcodes in {}. Rerun alevin-fry generate-permit-list and check the sample barcode inputs",
+            parent.display()
+        ));
     }
 
     // Sort cell frequencies: group by sample_idx first, then by frequency descending

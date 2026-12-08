@@ -543,6 +543,8 @@ fn binary_exits_with_an_error_for_zero_cell_collate_and_multi_barcode_view() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("could not collate"), "{stderr}");
+    assert!(stderr.contains("no retained cell barcodes"), "{stderr}");
+    assert!(stderr.contains("generate-permit-list"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 
     let output = Command::new(af)
@@ -555,4 +557,65 @@ fn binary_exits_with_an_error_for_zero_cell_collate_and_multi_barcode_view() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("multi-barcode"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn binary_reports_unreadable_permit_frequencies_for_an_active_sample() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = make_test_logger();
+    let rad_dir = tmp.path().join("rad");
+    std::fs::create_dir_all(&rad_dir).unwrap();
+    write_multi_bc_rad(&rad_dir.join("map.rad"), &[vec![5], vec![5]]);
+    let sample_list = tmp.path().join("samples.tsv");
+    write_sample_list(&sample_list, 3);
+    let gpl_dir = tmp.path().join("gpl");
+    let cells = generate_permit_list(multi_gpl_opts(
+        &rad_dir,
+        &gpl_dir,
+        CellFilterMethod::ForceCells(1),
+        sample_list,
+        &log,
+    ))
+    .unwrap();
+    assert_eq!(cells, 2);
+
+    let freq = gpl_dir.join("sample_sample0").join("permit_freq.bin");
+    let mut newer_freq = std::fs::read(&freq).unwrap();
+    let newer_version = u64::from_le_bytes(newer_freq[..8].try_into().unwrap()) + 1;
+    newer_freq[..8].copy_from_slice(&newer_version.to_le_bytes());
+    let empty_freq = tmp.path().join("empty.bin");
+    alevin_fry::utils::write_permit_list_freq(&empty_freq, CELL_BC_LEN, &Default::default())
+        .unwrap();
+    std::fs::remove_file(&freq).unwrap();
+    for (contents, detail) in [
+        (None, None),
+        (Some(vec![]), None),
+        (
+            Some(std::fs::read(empty_freq).unwrap()),
+            Some("no retained cell barcodes"),
+        ),
+        (Some(newer_freq), Some("exceeds the supported version")),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&freq, contents).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_alevin-fry"))
+            .arg("collate")
+            .arg("-i")
+            .arg(&gpl_dir)
+            .arg("-r")
+            .arg(&rad_dir)
+            .args(["-t", "2"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(freq.to_string_lossy().as_ref()), "{stderr}");
+        assert!(stderr.contains("generate-permit-list"), "{stderr}");
+        if let Some(detail) = detail {
+            assert!(stderr.contains(detail), "{stderr}");
+        }
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(!gpl_dir.join("collate.json").exists(), "{stderr}");
+    }
 }
