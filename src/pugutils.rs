@@ -77,6 +77,64 @@ fn one_edit_edge_direction(x_count: u32, y_count: u32) -> PugEdgeType {
 /// bidirected edges) where each node consists of an (equivalence
 /// class, UMI ID) pair.  Note, crucially, that the UMI ID is simply
 /// the rank of the UMI in the list of all distinct UMIs for this
+#[inline]
+fn add_pug_edge(
+    graph: &mut DiGraphMap<(u32, u32), ()>,
+    u_node: (u32, u32),
+    v_node: (u32, u32),
+    et: PugEdgeType,
+    bidirected: &mut u64,
+    unidirected: &mut u64,
+) {
+    match et {
+        PugEdgeType::BiDirected => {
+            graph.add_edge(u_node, v_node, ());
+            graph.add_edge(v_node, u_node, ());
+            *bidirected += 1;
+        }
+        PugEdgeType::XToY => {
+            graph.add_edge(u_node, v_node, ());
+            *unidirected += 1;
+        }
+        PugEdgeType::YToX => {
+            graph.add_edge(v_node, u_node, ());
+            *unidirected += 1;
+        }
+        PugEdgeType::NoEdge => {}
+    }
+}
+
+type UmiIndexMap = HashMap<u64, u32, ahash::RandomState>;
+type LazyUmiIndexSlot = Option<Option<UmiIndexMap>>;
+
+/// Lazily build and cache a `umi -> index` hash map for `eqid`.
+///
+/// Returns `None` if `umis` contains duplicate UMIs (which cannot occur for
+/// `EqMap`s constructed by `init_from_chunk*`, but keeps the caller 100% sound
+/// on synthetic inputs by falling back to brute-force comparison).
+fn get_or_build_umi_map<'a>(
+    ec_maps: &'a mut [LazyUmiIndexSlot],
+    eqid: usize,
+    umis: &[(u64, u32)],
+) -> Option<&'a UmiIndexMap> {
+    let slot = &mut ec_maps[eqid];
+    if slot.is_none() {
+        let mut map = HashMap::with_capacity_and_hasher(
+            umis.len(),
+            ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64),
+        );
+        let mut all_unique = true;
+        for (i, &(u, _)) in umis.iter().enumerate() {
+            if map.insert(u, i as u32).is_some() {
+                all_unique = false;
+                break;
+            }
+        }
+        *slot = Some(if all_unique { Some(map) } else { None });
+    }
+    slot.as_ref().and_then(|inner| inner.as_ref())
+}
+
 /// equivalence class.  There is a directed edge between any pair of
 /// vertices whose set of transcripts overlap and whose UMIs are within
 /// a Hamming distance of 1 of each other.  If one node has more than
@@ -94,45 +152,56 @@ pub fn extract_graph(
 
     // given 2 pairs (UMI, count), determine if an edge exists
     // between them, and if so, what type.
-    let mut has_edge = |x: &(u64, u32), y: &(u64, u32)| -> PugEdgeType {
-        let hdist = if pug_exact_umi {
-            if x.0 == y.0 { 0 } else { usize::MAX }
-        } else {
-            afutils::count_diff_2_bit_packed(x.0, y.0)
+    let has_edge =
+        |x: &(u64, u32), y: &(u64, u32), zero_edit: &mut u64, one_edit: &mut u64| -> PugEdgeType {
+            let hdist = if pug_exact_umi {
+                if x.0 == y.0 { 0 } else { usize::MAX }
+            } else {
+                afutils::count_diff_2_bit_packed(x.0, y.0)
+            };
+
+            if hdist == 0 {
+                *zero_edit += 1;
+                return PugEdgeType::BiDirected;
+            }
+
+            if hdist < 2 {
+                *one_edit += 1;
+                return one_edit_edge_direction(x.1, y.1);
+            }
+            PugEdgeType::NoEdge
         };
-
-        if hdist == 0 {
-            zero_edit += 1;
-            return PugEdgeType::BiDirected;
-        }
-
-        if hdist < 2 {
-            one_edit += 1;
-            return one_edit_edge_direction(x.1, y.1);
-        }
-        PugEdgeType::NoEdge
-    };
 
     let mut _bidirected = 0u64;
     let mut _unidirected = 0u64;
 
     let mut graph = DiGraphMap::<(u32, u32), ()>::new();
-    let mut hset = vec![0u8; eqmap.num_eq_classes()];
+    let num_eqs = eqmap.num_eq_classes();
+    let mut hset = vec![0u8; num_eqs];
     let mut idxvec: SmallVec<[u32; 128]> = SmallVec::new();
 
-    // insert all of the nodes up front to avoid redundant
-    // checks later.
-    for eqid in 0..eqmap.num_eq_classes() {
-        // get the info Vec<(UMI, frequency)>
-        let eq = &eqmap.eqc_info[eqid];
-        let u1 = &eq.umis;
-        for (xi, _x) in u1.iter().enumerate() {
+    // Insert all nodes up front and compute the tight active 2-bit UMI width
+    // (`probe_len <= 32`) from the bitwise OR of all UMIs in this cell. No two
+    // UMIs in `eqmap` can differ at any position >= `probe_len`.
+    let mut umi_or = 0u64;
+    for eqid in 0..num_eqs {
+        let u1 = &eqmap.eqc_info[eqid].umis;
+        for (xi, &(umi, _)) in u1.iter().enumerate() {
+            umi_or |= umi;
             graph.add_node((eqid as u32, xi as u32));
         }
     }
+    let probe_len: usize = if umi_or == 0 {
+        0
+    } else {
+        ((64 - umi_or.leading_zeros()) as usize).div_ceil(2)
+    };
+    // Crossover above which O(3L) hash probing beats brute-force popcount scans.
+    let hash_thresh: usize = (6 * probe_len).max(32);
+    let mut ec_maps: Vec<LazyUmiIndexSlot> = vec![None; num_eqs];
 
     // for every equivalence class in this cell
-    for eqid in 0..eqmap.num_eq_classes() {
+    for eqid in 0..num_eqs {
         if verbose && eqid % 1000 == 0 {
             print!("\rprocessed {:?} eq classes", eqid);
             io::stdout().flush().expect("Could not flush stdout");
@@ -140,55 +209,73 @@ pub fn extract_graph(
 
         // get the info Vec<(UMI, frequency)>
         let eq = &eqmap.eqc_info[eqid];
-
-        // for each (umi, count) pair and its index
         let u1 = &eq.umis;
-        for (xi, x) in u1.iter().enumerate() {
-            // add a node
-            // graph.add_node((eqid as u32, xi as u32));
 
-            // for each (umi, freq) pair and node after this one
-            for (xi2, x2) in u1.iter().enumerate().skip(xi + 1) {
-                //for xi2 in (xi + 1)..u1.len() {
-                // x2 is the other (umi, freq) pair
-                //let x2 = &u1[xi2];
-
-                // add a node for it
-                // graph.add_node((eqid as u32, xi2 as u32));
-
-                // determine if an edge exists between x and x2, and if so, what kind
-                let et = has_edge(x, x2);
-                // for each type of edge, add the appropriate edge in the graph
-                match et {
-                    PugEdgeType::BiDirected => {
-                        graph.add_edge((eqid as u32, xi as u32), (eqid as u32, xi2 as u32), ());
-                        graph.add_edge((eqid as u32, xi2 as u32), (eqid as u32, xi as u32), ());
-                        _bidirected += 1;
-                        //if multi_gene_vec[eqid] == true {
-                        //    bidirected_in_multigene += 1;
-                        //}
+        // Within-EC edges.
+        if pug_exact_umi {
+            // In `EqMap` built from chunks, UMIs within an EC are deduplicated,
+            // so a unique hash map implies zero within-EC exact-match edges.
+            let handled = if u1.len() > 16 {
+                get_or_build_umi_map(&mut ec_maps, eqid, u1).is_some()
+            } else {
+                false
+            };
+            if !handled {
+                for (xi, x) in u1.iter().enumerate() {
+                    for (xi2, x2) in u1.iter().enumerate().skip(xi + 1) {
+                        let et = has_edge(x, x2, &mut zero_edit, &mut one_edit);
+                        add_pug_edge(
+                            &mut graph,
+                            (eqid as u32, xi as u32),
+                            (eqid as u32, xi2 as u32),
+                            et,
+                            &mut _bidirected,
+                            &mut _unidirected,
+                        );
                     }
-                    PugEdgeType::XToY => {
-                        graph.add_edge((eqid as u32, xi as u32), (eqid as u32, xi2 as u32), ());
-                        _unidirected += 1;
-                        //if multi_gene_vec[eqid] == true {
-                        //    unidirected_in_multigene += 1;
-                        //}
+                }
+            }
+        } else if u1.len() > hash_thresh
+            && let Some(map) = get_or_build_umi_map(&mut ec_maps, eqid, u1)
+        {
+            for (xi, &(umi, cnt)) in u1.iter().enumerate() {
+                for pos in 0..probe_len {
+                    let shift = 2 * pos;
+                    for x in 1u64..=3 {
+                        let neigh = umi ^ (x << shift);
+                        if let Some(&xi2) = map.get(&neigh)
+                            && (xi2 as usize) > xi
+                        {
+                            one_edit += 1;
+                            let et = one_edit_edge_direction(cnt, u1[xi2 as usize].1);
+                            add_pug_edge(
+                                &mut graph,
+                                (eqid as u32, xi as u32),
+                                (eqid as u32, xi2),
+                                et,
+                                &mut _bidirected,
+                                &mut _unidirected,
+                            );
+                        }
                     }
-                    PugEdgeType::YToX => {
-                        graph.add_edge((eqid as u32, xi2 as u32), (eqid as u32, xi as u32), ());
-                        _unidirected += 1;
-                        //if multi_gene_vec[eqid] == true {
-                        //    unidirected_in_multigene += 1;
-                        //}
-                    }
-                    PugEdgeType::NoEdge => {}
+                }
+            }
+        } else {
+            for (xi, x) in u1.iter().enumerate() {
+                for (xi2, x2) in u1.iter().enumerate().skip(xi + 1) {
+                    let et = has_edge(x, x2, &mut zero_edit, &mut one_edit);
+                    add_pug_edge(
+                        &mut graph,
+                        (eqid as u32, xi as u32),
+                        (eqid as u32, xi2 as u32),
+                        et,
+                        &mut _bidirected,
+                        &mut _unidirected,
+                    );
                 }
             }
         }
 
-        //hset.clear();
-        //hset.resize(eqmap.num_eq_classes(), 0u8);
         for i in &idxvec {
             hset[*i as usize] = 0u8;
         }
@@ -221,45 +308,89 @@ pub fn extract_graph(
 
                 // compare all the umis between eqid and eq2id
                 let u2 = &eq2.umis;
-                for (xi, x) in u1.iter().enumerate() {
-                    // Node for equiv : eqid and umi : xi
-                    // graph.add_node((eqid as u32, xi as u32));
+                if u1.is_empty() || u2.is_empty() {
+                    continue;
+                }
 
-                    for (yi, y) in u2.iter().enumerate() {
-                        // Node for equiv : eq2id and umi : yi
-                        // graph.add_node((*eq2id as u32, yi as u32));
+                let use_hash = if pug_exact_umi {
+                    u1.len().saturating_mul(u2.len()) > 64
+                } else {
+                    u1.len().max(u2.len()) > hash_thresh
+                };
 
-                        let et = has_edge(x, y);
-                        match et {
-                            PugEdgeType::BiDirected => {
-                                graph.add_edge((eqid as u32, xi as u32), (*eq2id, yi as u32), ());
-                                graph.add_edge((*eq2id, yi as u32), (eqid as u32, xi as u32), ());
-                                _bidirected += 1;
-                                //if multi_gene_vec[eqid] == true
-                                //    || multi_gene_vec[*eq2id as usize] == true
-                                //{
-                                //    bidirected_in_multigene += 1;
-                                //}
+                let mut handled_by_hash = false;
+                if use_hash {
+                    let (small_eq, small_u, big_eq, big_u, swapped) = if u1.len() <= u2.len() {
+                        (eqid as u32, u1, *eq2id, u2, false)
+                    } else {
+                        (*eq2id, u2, eqid as u32, u1, true)
+                    };
+                    if let Some(big_map) =
+                        get_or_build_umi_map(&mut ec_maps, big_eq as usize, big_u)
+                    {
+                        handled_by_hash = true;
+                        for (si, &(umi, scnt)) in small_u.iter().enumerate() {
+                            // 0-edit exact match
+                            if let Some(&bi) = big_map.get(&umi) {
+                                zero_edit += 1;
+                                add_pug_edge(
+                                    &mut graph,
+                                    (small_eq, si as u32),
+                                    (big_eq, bi),
+                                    PugEdgeType::BiDirected,
+                                    &mut _bidirected,
+                                    &mut _unidirected,
+                                );
                             }
-                            PugEdgeType::XToY => {
-                                graph.add_edge((eqid as u32, xi as u32), (*eq2id, yi as u32), ());
-                                _unidirected += 1;
-                                //if multi_gene_vec[eqid] == true
-                                //    || multi_gene_vec[*eq2id as usize] == true
-                                //{
-                                //    unidirected_in_multigene += 1;
-                                //}
+                            if !pug_exact_umi {
+                                for pos in 0..probe_len {
+                                    let shift = 2 * pos;
+                                    for x in 1u64..=3 {
+                                        let neigh = umi ^ (x << shift);
+                                        if let Some(&bi) = big_map.get(&neigh) {
+                                            one_edit += 1;
+                                            let bcnt = big_u[bi as usize].1;
+                                            let (u_node, v_node, et) = if !swapped {
+                                                (
+                                                    (small_eq, si as u32),
+                                                    (big_eq, bi),
+                                                    one_edit_edge_direction(scnt, bcnt),
+                                                )
+                                            } else {
+                                                (
+                                                    (big_eq, bi),
+                                                    (small_eq, si as u32),
+                                                    one_edit_edge_direction(bcnt, scnt),
+                                                )
+                                            };
+                                            add_pug_edge(
+                                                &mut graph,
+                                                u_node,
+                                                v_node,
+                                                et,
+                                                &mut _bidirected,
+                                                &mut _unidirected,
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            PugEdgeType::YToX => {
-                                graph.add_edge((*eq2id, yi as u32), (eqid as u32, xi as u32), ());
-                                _unidirected += 1;
-                                //if multi_gene_vec[eqid] == true
-                                //    || multi_gene_vec[*eq2id as usize] == true
-                                //{
-                                //    unidirected_in_multigene += 1;
-                                //}
-                            }
-                            PugEdgeType::NoEdge => {}
+                        }
+                    }
+                }
+
+                if !handled_by_hash {
+                    for (xi, x) in u1.iter().enumerate() {
+                        for (yi, y) in u2.iter().enumerate() {
+                            let et = has_edge(x, y, &mut zero_edit, &mut one_edit);
+                            add_pug_edge(
+                                &mut graph,
+                                (eqid as u32, xi as u32),
+                                (*eq2id, yi as u32),
+                                et,
+                                &mut _bidirected,
+                                &mut _unidirected,
+                            );
                         }
                     }
                 }
@@ -2413,5 +2544,261 @@ mod one_edit_direction_tests {
             one_edit_edge_direction(u32::MAX, 1 << 30),
             PugEdgeType::XToY
         );
+    }
+}
+
+#[cfg(test)]
+mod extract_graph_tests {
+    use super::*;
+    use crate::eq_class::EqMapEntry;
+    use std::collections::BTreeSet;
+
+    type SyntheticEc<'a> = (&'a [u32], Vec<(u64, u32)>);
+    type NodeId = (u32, u32);
+    type GraphSig = (BTreeSet<NodeId>, BTreeSet<(NodeId, NodeId)>);
+
+    fn build_synthetic_eqmap(num_refs: usize, ecs: &[SyntheticEc<'_>]) -> EqMap {
+        let mut eqmap = EqMap::new(
+            num_refs as u32,
+            crate::eq_class::EqMapType::TranscriptLevel,
+            false,
+        );
+        eqmap.eq_label_starts.push(0);
+        for (eq_num, (refs, umis)) in ecs.iter().enumerate() {
+            for &r in *refs {
+                eqmap.label_counts[r as usize] += 1;
+            }
+            eqmap.label_list_size += refs.len();
+            eqmap.eq_labels.extend_from_slice(refs);
+            eqmap.eq_label_starts.push(eqmap.eq_labels.len() as u32);
+            eqmap.eqc_info.push(EqMapEntry {
+                umis: umis.clone(),
+                eq_num: eq_num as u32,
+            });
+        }
+        eqmap.fill_ref_offsets();
+        eqmap.fill_label_sizes();
+        for (eq_num, (refs, _)) in ecs.iter().enumerate() {
+            for &r in *refs {
+                eqmap.ref_offsets[r as usize] -= 1;
+                let pos = eqmap.ref_offsets[r as usize] as usize;
+                eqmap.ref_labels[pos] = eq_num as u32;
+            }
+        }
+        eqmap
+    }
+
+    fn brute_force_extract_graph(eqmap: &EqMap, pug_exact_umi: bool) -> DiGraphMap<(u32, u32), ()> {
+        let mut g = DiGraphMap::<(u32, u32), ()>::new();
+        for eqid in 0..eqmap.num_eq_classes() {
+            for xi in 0..eqmap.eqc_info[eqid].umis.len() {
+                g.add_node((eqid as u32, xi as u32));
+            }
+        }
+        let add_pair = |g: &mut DiGraphMap<(u32, u32), ()>,
+                        u: (u32, u32),
+                        v: (u32, u32),
+                        x: (u64, u32),
+                        y: (u64, u32)| {
+            let d = if pug_exact_umi {
+                if x.0 == y.0 { 0 } else { usize::MAX }
+            } else {
+                afutils::count_diff_2_bit_packed(x.0, y.0)
+            };
+            if d == 0 {
+                g.add_edge(u, v, ());
+                g.add_edge(v, u, ());
+            } else if d == 1 {
+                match one_edit_edge_direction(x.1, y.1) {
+                    PugEdgeType::BiDirected => {
+                        g.add_edge(u, v, ());
+                        g.add_edge(v, u, ());
+                    }
+                    PugEdgeType::XToY => {
+                        g.add_edge(u, v, ());
+                    }
+                    PugEdgeType::YToX => {
+                        g.add_edge(v, u, ());
+                    }
+                    PugEdgeType::NoEdge => {}
+                }
+            }
+        };
+        for eqid in 0..eqmap.num_eq_classes() {
+            let u1 = &eqmap.eqc_info[eqid].umis;
+            for xi in 0..u1.len() {
+                for xi2 in (xi + 1)..u1.len() {
+                    add_pair(
+                        &mut g,
+                        (eqid as u32, xi as u32),
+                        (eqid as u32, xi2 as u32),
+                        u1[xi],
+                        u1[xi2],
+                    );
+                }
+            }
+            for eq2id in (eqid + 1)..eqmap.num_eq_classes() {
+                let r1 = eqmap.refs_for_eqc(eqid as u32);
+                let r2 = eqmap.refs_for_eqc(eq2id as u32);
+                if !r1.iter().any(|r| r2.contains(r)) {
+                    continue;
+                }
+                let u2 = &eqmap.eqc_info[eq2id].umis;
+                for (xi, &x) in u1.iter().enumerate() {
+                    for (yi, &y) in u2.iter().enumerate() {
+                        add_pair(
+                            &mut g,
+                            (eqid as u32, xi as u32),
+                            (eq2id as u32, yi as u32),
+                            x,
+                            y,
+                        );
+                    }
+                }
+            }
+        }
+        g
+    }
+
+    fn graph_signature(g: &DiGraphMap<NodeId, ()>) -> GraphSig {
+        let nodes: BTreeSet<_> = g.nodes().collect();
+        let edges: BTreeSet<_> = g.all_edges().map(|(a, b, _)| (a, b)).collect();
+        (nodes, edges)
+    }
+
+    #[test]
+    fn extract_graph_matches_brute_force_across_sizes_and_modes() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Test short, medium, and long UMI bit-widths, including ECs both below
+        // and well above the hash-probing crossover threshold.
+        for &(umi_len, n_large, n_small) in
+            &[(4u32, 120usize, 15usize), (10, 220, 25), (16, 200, 10)]
+        {
+            let mask = (1u64 << (2 * umi_len)) - 1;
+            // Generate UMIs with clustered 1-edit neighbors so edges are dense.
+            let mut gen_ec_umis = |n: usize| -> Vec<(u64, u32)> {
+                let mut set = BTreeSet::new();
+                let mut anchors = Vec::new();
+                for _ in 0..16 {
+                    anchors.push(next() & mask);
+                }
+                while set.len() < n {
+                    let base = anchors[(next() as usize) % anchors.len()];
+                    let u = if next() % 3 == 0 {
+                        let pos = (next() as u32) % umi_len;
+                        let flip = 1 + (next() % 3);
+                        base ^ (flip << (2 * pos))
+                    } else if next() % 2 == 0 {
+                        next() & mask
+                    } else {
+                        base
+                    };
+                    set.insert(u);
+                }
+                set.into_iter()
+                    .map(|u| (u, 1 + (next() as u32 % 12)))
+                    .collect()
+            };
+
+            let u0 = gen_ec_umis(n_large);
+            let u1 = gen_ec_umis(n_large - 20);
+            let u2 = gen_ec_umis(n_small);
+            let u3 = gen_ec_umis(n_large / 2);
+
+            let eqmap = build_synthetic_eqmap(
+                6,
+                &[
+                    (&[0, 1], u0),
+                    (&[1, 2], u1),
+                    (&[0, 2, 3], u2),
+                    (&[4, 5], u3), // disjoint component
+                ],
+            );
+
+            for pug_exact in [false, true] {
+                let got = extract_graph(&eqmap, pug_exact, &log);
+                let expected = brute_force_extract_graph(&eqmap, pug_exact);
+                assert_eq!(
+                    graph_signature(&got),
+                    graph_signature(&expected),
+                    "graph mismatch for umi_len={umi_len}, pug_exact={pug_exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_graph_handles_all_zero_umis_and_duplicate_umi_fallback() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        // Synthetic non-deduplicated EC + all-zero UMIs.
+        let eqmap = build_synthetic_eqmap(
+            2,
+            &[
+                (&[0], vec![(0, 3); 80]),
+                (&[0, 1], vec![(0, 1), (0, 5), (1, 2)]),
+            ],
+        );
+        for pug_exact in [false, true] {
+            let got = extract_graph(&eqmap, pug_exact, &log);
+            let expected = brute_force_extract_graph(&eqmap, pug_exact);
+            assert_eq!(
+                graph_signature(&got),
+                graph_signature(&expected),
+                "fallback mismatch for pug_exact={pug_exact}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark comparing O(3L) hash probing vs brute force on deep ECs"]
+    fn extract_graph_deep_ec_scaling_bench() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let umi_len = 12u32;
+        let mask = (1u64 << (2 * umi_len)) - 1;
+        for &n in &[250usize, 1000, 2000, 4000] {
+            let mut state = 0x1234_5678_9abc_def0u64 ^ (n as u64);
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut make_umis = |k: usize| -> Vec<(u64, u32)> {
+                let mut set = BTreeSet::new();
+                while set.len() < k {
+                    set.insert(next() & mask);
+                }
+                set.into_iter()
+                    .map(|u| (u, 1 + (next() as u32 % 8)))
+                    .collect()
+            };
+            let eqmap = build_synthetic_eqmap(2, &[(&[0, 1], make_umis(n)), (&[1], make_umis(n))]);
+
+            let t0 = std::time::Instant::now();
+            let g_opt = extract_graph(&eqmap, false, &log);
+            let dt_opt = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            let g_bf = brute_force_extract_graph(&eqmap, false);
+            let dt_bf = t1.elapsed();
+
+            assert_eq!(g_opt.node_count(), g_bf.node_count());
+            assert_eq!(g_opt.edge_count(), g_bf.edge_count());
+            println!(
+                "U={n:4} (2 overlapping ECs, L=12): O(3L)={:.2}ms vs brute_force={:.2}ms (speedup={:.1}x, edges={})",
+                dt_opt.as_secs_f64() * 1e3,
+                dt_bf.as_secs_f64() * 1e3,
+                dt_bf.as_secs_f64() / dt_opt.as_secs_f64(),
+                g_opt.edge_count(),
+            );
+        }
     }
 }
