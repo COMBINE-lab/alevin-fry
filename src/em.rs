@@ -26,12 +26,607 @@ use std::f32;
 //}
 
 const _MIN_ALPHA: f32 = 1e-8;
-const MIN_OUTPUT_ALPHA: f32 = 0.01;
-const ALPHA_CHECK_CUTOFF: f32 = 1e-2;
+const MIN_OUTPUT_ALPHA_F64: f64 = 0.01;
+const ALPHA_CHECK_CUTOFF_F64: f64 = 1e-2;
 
 const MIN_ITER: u32 = 2;
-const MAX_ITER: u32 = 100;
-const REL_DIFF_TOLERANCE: f32 = 1e-2;
+const MAX_ITER: u32 = 200;
+const REL_DIFF_TOLERANCE_F64: f64 = 1e-5;
+const SQUAREM_MIN_STEP: f64 = 1.0;
+const SQUAREM_INIT_STEP_MAX: f64 = 4.0;
+const SQUAREM_MSTEP: f64 = 4.0;
+const SQUAREM_MAX_STEP: f64 = 1e6;
+const SQUAREM_NORM_EPS: f64 = 1e-30;
+
+/// Compact support-sized scratch vectors for monotone S3 SQUAREM in `f64`.
+///
+/// Sized to `support.len()` rather than `num_alphas`, so idle workers retain
+/// only a few kilobytes of L1/L2-friendly buffers.
+#[derive(Debug, Default)]
+struct SquaremWork {
+    t0: Vec<f64>,
+    t1: Vec<f64>,
+    t2: Vec<f64>,
+    tq: Vec<f64>,
+    ts: Vec<f64>,
+}
+
+impl SquaremWork {
+    fn resize(&mut self, len: usize) {
+        self.t0.resize(len, 0.0);
+        self.t1.resize(len, 0.0);
+        self.t2.resize(len, 0.0);
+        self.tq.resize(len, 0.0);
+        self.ts.resize(len, 0.0);
+    }
+}
+
+#[inline]
+fn em_converged(prev: &[f64], next: &[f64]) -> bool {
+    for (&a, &b) in prev.iter().zip(next.iter()) {
+        if (b > ALPHA_CHECK_CUTOFF_F64 || a > ALPHA_CHECK_CUTOFF_F64)
+            && (a - b).abs() > REL_DIFF_TOLERANCE_F64
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Run monotone S3 SQUAREM (Varadhan & Roland 2008) with adaptive trust-region
+/// `step_max` in `f64` over a compact contiguous component `[0..k)`.
+///
+/// `work.t0[..k]` must hold the initial estimate on entry and holds the
+/// converged estimate on exit. Returns the number of EM evaluations performed.
+///
+/// When `loglik_fn` is `Some`, a SQUAREM jump is accepted only if it preserves
+/// total molecule mass and does not decrease the exact incomplete-data
+/// log-likelihood (`ll(ts) >= ll(t2)`). When `loglik_fn` is `None` (coupled
+/// USA fixed-point iteration), a jump is accepted only if it preserves mass and
+/// does not increase the fixed-point residual `||F(ts) - ts||_2 <= ||t2 - t1||_2`,
+/// reusing `F(ts)` as the next iteration's `t1` with zero wasted evaluations.
+fn run_squarem_compact<FStep, FLogLik>(
+    k: usize,
+    work: &mut SquaremWork,
+    mut step_fn: FStep,
+    mut loglik_fn: Option<FLogLik>,
+) -> u32
+where
+    FStep: FnMut(&[f64], &mut [f64]),
+    FLogLik: FnMut(&[f64]) -> Option<f64>,
+{
+    if k == 0 {
+        return 0;
+    }
+
+    let mut evals: u32 = 0;
+    let mut have_t1 = false;
+    let mut step_max = SQUAREM_INIT_STEP_MAX;
+
+    while evals < MAX_ITER {
+        if !have_t1 {
+            work.t1[..k].fill(0.0);
+            step_fn(&work.t0[..k], &mut work.t1[..k]);
+            evals += 1;
+
+            if evals >= MIN_ITER && em_converged(&work.t0[..k], &work.t1[..k]) {
+                work.t0[..k].copy_from_slice(&work.t1[..k]);
+                break;
+            }
+            if evals >= MAX_ITER {
+                work.t0[..k].copy_from_slice(&work.t1[..k]);
+                break;
+            }
+        }
+        have_t1 = false;
+
+        work.t2[..k].fill(0.0);
+        step_fn(&work.t1[..k], &mut work.t2[..k]);
+        evals += 1;
+
+        if evals >= MIN_ITER && em_converged(&work.t1[..k], &work.t2[..k]) {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            break;
+        }
+        if evals >= MAX_ITER {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            break;
+        }
+
+        let mut r2 = 0.0_f64;
+        let mut v2 = 0.0_f64;
+        let mut res_t1_t2_sq = 0.0_f64;
+        for i in 0..k {
+            let r = work.t1[i] - work.t0[i];
+            let d = work.t2[i] - work.t1[i];
+            let v = d - r;
+            r2 += r * r;
+            v2 += v * v;
+            res_t1_t2_sq += d * d;
+        }
+
+        if v2 <= SQUAREM_NORM_EPS || r2 <= SQUAREM_NORM_EPS {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            continue;
+        }
+        let ratio = r2 / v2;
+        if !ratio.is_finite() {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            continue;
+        }
+        let mut s = ratio.sqrt().clamp(SQUAREM_MIN_STEP, step_max);
+        if s <= SQUAREM_MIN_STEP {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            continue;
+        }
+        let hit_step_max = s >= step_max;
+
+        let sum_t2: f64 = work.t2[..k].iter().sum();
+        let ll_t2 = loglik_fn.as_mut().and_then(|ll| ll(&work.t2[..k]));
+
+        let mut accepted = false;
+        for attempt in 0..2 {
+            if s <= SQUAREM_MIN_STEP || evals >= MAX_ITER {
+                break;
+            }
+            for i in 0..k {
+                let r = work.t1[i] - work.t0[i];
+                let v = (work.t2[i] - work.t1[i]) - r;
+                let cand = work.t0[i] + 2.0 * s * r + s * s * v;
+                work.tq[i] = if cand.is_finite() && cand > 0.0 {
+                    cand
+                } else {
+                    0.0
+                };
+            }
+
+            work.ts[..k].fill(0.0);
+            step_fn(&work.tq[..k], &mut work.ts[..k]);
+            evals += 1;
+
+            let sum_ts: f64 = work.ts[..k].iter().sum();
+            let mass_ok = sum_ts.is_finite()
+                && sum_t2.is_finite()
+                && (sum_ts - sum_t2).abs() <= 1e-6 * sum_t2.max(1.0);
+
+            if let Some(ref mut ll) = loglik_fn {
+                if mass_ok
+                    && let (Some(v_ts), Some(v_t2)) = (ll(&work.ts[..k]), ll_t2)
+                    && v_ts.is_finite()
+                    && v_t2.is_finite()
+                    && v_ts >= v_t2
+                {
+                    work.t0[..k].copy_from_slice(&work.ts[..k]);
+                    accepted = true;
+                    if attempt == 0 && hit_step_max {
+                        step_max = (step_max * SQUAREM_MSTEP).min(SQUAREM_MAX_STEP);
+                    }
+                    break;
+                }
+            } else if mass_ok && evals < MAX_ITER {
+                work.t1[..k].fill(0.0);
+                step_fn(&work.ts[..k], &mut work.t1[..k]);
+                evals += 1;
+
+                let mut res_new_sq = 0.0_f64;
+                for i in 0..k {
+                    let d = work.t1[i] - work.ts[i];
+                    res_new_sq += d * d;
+                }
+                if res_new_sq.is_finite() && res_new_sq <= res_t1_t2_sq {
+                    work.t0[..k].copy_from_slice(&work.ts[..k]);
+                    accepted = true;
+                    if attempt == 0 && hit_step_max {
+                        step_max = (step_max * SQUAREM_MSTEP).min(SQUAREM_MAX_STEP);
+                    }
+                    if evals >= MIN_ITER && em_converged(&work.t0[..k], &work.t1[..k]) {
+                        work.t0[..k].copy_from_slice(&work.t1[..k]);
+                        return evals;
+                    }
+                    have_t1 = true;
+                    break;
+                }
+            }
+            s = 0.5 * (s + 1.0);
+        }
+
+        if !accepted {
+            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            step_max = (step_max * 0.5).max(SQUAREM_INIT_STEP_MAX);
+        }
+    }
+
+    evals
+}
+
+#[inline]
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        parent[x as usize] = parent[p as usize];
+        x = p;
+    }
+    x
+}
+
+#[inline]
+fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb as usize] = ra;
+        } else {
+            parent[ra as usize] = rb;
+        }
+    }
+}
+
+/// Solves a standard (non-USA, unit-weight) EM problem by decomposing the
+/// ambiguous equivalence classes into independent connected components and
+/// running monotone `f64` SQUAREM on each component independently.
+///
+/// Singleton-only features never interact with any ambiguous class and keep
+/// their exact unique counts untouched. `unique_counts` holds the per-feature
+/// singleton count for every feature in `ambig_feats` (or `0.0`), and the
+/// solved estimates are emitted via `emit(global_feature_id, value_f64)`.
+#[allow(clippy::too_many_arguments)]
+fn solve_standard_components<'a, I, FUnique, FEmit>(
+    multi_classes: I,
+    num_alphas: usize,
+    init_type: EmInitType,
+    do_last_round: bool,
+    work: &mut SquaremWork,
+    mut unique_count_of: FUnique,
+    mut emit: FEmit,
+) -> u32
+where
+    I: IntoIterator<Item = (&'a [u32], u32)>,
+    FUnique: FnMut(u32) -> f64,
+    FEmit: FnMut(u32, f64),
+{
+    let classes: Vec<(&'a [u32], u32)> = multi_classes
+        .into_iter()
+        .filter(|(labels, count)| labels.len() > 1 && *count > 0)
+        .collect();
+    if classes.is_empty() {
+        return 0;
+    }
+
+    // Collect sorted unique features participating in multi-label classes.
+    let mut feats: Vec<u32> = Vec::new();
+    for &(labels, _) in &classes {
+        feats.extend_from_slice(labels);
+    }
+    feats.sort_unstable();
+    feats.dedup();
+    let n_feats = feats.len();
+
+    // Union-find over 0..n_feats.
+    let mut parent: Vec<u32> = (0..n_feats as u32).collect();
+    for &(labels, _) in &classes {
+        let first = feats.binary_search(&labels[0]).unwrap() as u32;
+        for &l in &labels[1..] {
+            let idx = feats.binary_search(&l).unwrap() as u32;
+            uf_union(&mut parent, first, idx);
+        }
+    }
+
+    // Assign compact component IDs in ascending order of minimum feature ID.
+    let mut comp_id_of_root = vec![u32::MAX; n_feats];
+    let mut comp_of_feat = vec![0u32; n_feats];
+    let mut comp_local_idx = vec![0u32; n_feats];
+    let mut comp_feats: Vec<Vec<u32>> = Vec::new();
+
+    for i in 0..n_feats {
+        let root = uf_find(&mut parent, i as u32) as usize;
+        let cid = if comp_id_of_root[root] == u32::MAX {
+            let id = comp_feats.len() as u32;
+            comp_id_of_root[root] = id;
+            comp_feats.push(Vec::new());
+            id
+        } else {
+            comp_id_of_root[root]
+        };
+        comp_of_feat[i] = cid;
+        comp_local_idx[i] = comp_feats[cid as usize].len() as u32;
+        comp_feats[cid as usize].push(feats[i]);
+    }
+
+    // Partition multi-label classes into their components with compact local
+    // label indices in 0..comp_len.
+    let n_comps = comp_feats.len();
+    let mut comp_classes: Vec<Vec<(Vec<u32>, f64)>> = vec![Vec::new(); n_comps];
+    for &(labels, count) in &classes {
+        let first_idx = feats.binary_search(&labels[0]).unwrap();
+        let cid = comp_of_feat[first_idx] as usize;
+        let local_labels: Vec<u32> = labels
+            .iter()
+            .map(|l| comp_local_idx[feats.binary_search(l).unwrap()])
+            .collect();
+        comp_classes[cid].push((local_labels, count as f64));
+    }
+
+    let mut rng = rand::rng();
+    let uni_prior = 1.0 / (num_alphas as f64);
+    let mut total_evals = 0u32;
+
+    for (cid, g_feats) in comp_feats.iter().enumerate() {
+        let k = g_feats.len();
+        work.resize(k);
+        let mut uniq = vec![0.0_f64; k];
+        for (li, &gf) in g_feats.iter().enumerate() {
+            let u = unique_count_of(gf);
+            uniq[li] = u;
+            work.t0[li] = match init_type {
+                EmInitType::Uniform => uni_prior,
+                EmInitType::Informative => (u + 0.5) * 1e-3,
+                EmInitType::Random => rng.random::<f64>() + 1e-5,
+            };
+        }
+
+        // Sort classes deterministically within the component so results do
+        // not depend on HashMap iteration order.
+        let mut c_classes = std::mem::take(&mut comp_classes[cid]);
+        c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let step_comp = |a_in: &[f64], a_out: &mut [f64]| {
+            a_out.copy_from_slice(&uniq);
+            for (labels, count) in &c_classes {
+                let mut denom = 0.0_f64;
+                for &l in labels {
+                    denom += a_in[l as usize];
+                }
+                if denom > 0.0 {
+                    let inv = *count / denom;
+                    for &l in labels {
+                        let i = l as usize;
+                        a_out[i] += a_in[i] * inv;
+                    }
+                }
+            }
+        };
+
+        let ll_comp = |a: &[f64]| -> Option<f64> {
+            let mut sum_a = 0.0_f64;
+            for &v in a {
+                if !v.is_finite() || v < 0.0 {
+                    return None;
+                }
+                sum_a += v;
+            }
+            if sum_a <= 0.0 {
+                return None;
+            }
+            let mut ll = 0.0_f64;
+            let mut total_c = 0.0_f64;
+            for (li, &u) in uniq.iter().enumerate() {
+                if u > 0.0 {
+                    let v = a[li];
+                    if v <= 0.0 {
+                        return None;
+                    }
+                    total_c += u;
+                    ll += u * v.ln();
+                }
+            }
+            for (labels, count) in &c_classes {
+                total_c += *count;
+                let mut denom = 0.0_f64;
+                for &l in labels {
+                    denom += a[l as usize];
+                }
+                if denom <= 0.0 || !denom.is_finite() {
+                    return None;
+                }
+                ll += *count * denom.ln();
+            }
+            Some(ll - total_c * sum_a.ln())
+        };
+
+        total_evals += run_squarem_compact(k, work, step_comp, Some(ll_comp));
+
+        if do_last_round {
+            for v in &mut work.t0[..k] {
+                if *v < MIN_OUTPUT_ALPHA_F64 {
+                    *v = 0.0;
+                }
+            }
+            work.t1[..k].fill(0.0);
+            step_comp(&work.t0[..k], &mut work.t1[..k]);
+            work.t0[..k].copy_from_slice(&work.t1[..k]);
+        }
+
+        for (li, &gf) in g_feats.iter().enumerate() {
+            emit(gf, work.t0[li]);
+        }
+    }
+
+    total_evals
+}
+
+/// Solves a coupled USA-mode EM problem by decomposing the gene-interaction
+/// graph into independent connected components (packing each gene's S/U/A
+/// states adjacently as `[3*j, 3*j+1, 3*j+2]`) and running residual-guarded
+/// `f64` SQUAREM on each component independently.
+#[allow(clippy::too_many_arguments)]
+fn solve_usa_components<FUnique, FEmit>(
+    eqclasses: &IndexedEqList,
+    cell_data: &[(u32, u32)],
+    usa_offsets: (usize, usize),
+    num_alphas: usize,
+    init_type: EmInitType,
+    do_last_round: bool,
+    work: &mut SquaremWork,
+    mut unique_count_of: FUnique,
+    mut emit: FEmit,
+) -> u32
+where
+    FUnique: FnMut(u32) -> f64,
+    FEmit: FnMut(u32, f64),
+{
+    let (u_off, a_off) = usa_offsets;
+    let decode_usa = |label: u32| -> (u32, u32) {
+        let idx = label as usize;
+        if idx >= a_off {
+            ((idx - a_off) as u32, 2)
+        } else if idx >= u_off {
+            ((idx - u_off) as u32, 1)
+        } else {
+            (label, 0)
+        }
+    };
+    let encode_usa = |gene: u32, state: u32| -> u32 {
+        match state {
+            0 => gene,
+            1 => gene + u_off as u32,
+            _ => gene + a_off as u32,
+        }
+    };
+
+    let multi: Vec<(&[u32], u32)> = cell_data
+        .iter()
+        .filter_map(|&(eq_id, count)| {
+            if count == 0 {
+                return None;
+            }
+            let labels = eqclasses.refs_for_eqc(eq_id);
+            (labels.len() > 1).then_some((labels, count))
+        })
+        .collect();
+    if multi.is_empty() {
+        return 0;
+    }
+
+    let mut genes: Vec<u32> = Vec::new();
+    for &(labels, _) in &multi {
+        for &l in labels {
+            genes.push(decode_usa(l).0);
+        }
+    }
+    genes.sort_unstable();
+    genes.dedup();
+    let n_genes = genes.len();
+
+    let mut parent: Vec<u32> = (0..n_genes as u32).collect();
+    for &(labels, _) in &multi {
+        let first_g = genes.binary_search(&decode_usa(labels[0]).0).unwrap() as u32;
+        for &l in &labels[1..] {
+            let gi = genes.binary_search(&decode_usa(l).0).unwrap() as u32;
+            uf_union(&mut parent, first_g, gi);
+        }
+    }
+
+    let mut comp_id_of_root = vec![u32::MAX; n_genes];
+    let mut comp_of_gene = vec![0u32; n_genes];
+    let mut comp_local_gene = vec![0u32; n_genes];
+    let mut comp_genes: Vec<Vec<u32>> = Vec::new();
+    for i in 0..n_genes {
+        let root = uf_find(&mut parent, i as u32) as usize;
+        let cid = if comp_id_of_root[root] == u32::MAX {
+            let id = comp_genes.len() as u32;
+            comp_id_of_root[root] = id;
+            comp_genes.push(Vec::new());
+            id
+        } else {
+            comp_id_of_root[root]
+        };
+        comp_of_gene[i] = cid;
+        comp_local_gene[i] = comp_genes[cid as usize].len() as u32;
+        comp_genes[cid as usize].push(genes[i]);
+    }
+
+    let n_comps = comp_genes.len();
+    let mut comp_classes: Vec<Vec<(Vec<u32>, f64)>> = vec![Vec::new(); n_comps];
+    for &(labels, count) in &multi {
+        let first_gi = genes.binary_search(&decode_usa(labels[0]).0).unwrap();
+        let cid = comp_of_gene[first_gi] as usize;
+        let local_labels: Vec<u32> = labels
+            .iter()
+            .map(|&l| {
+                let (g, st) = decode_usa(l);
+                let lg = comp_local_gene[genes.binary_search(&g).unwrap()];
+                3 * lg + st
+            })
+            .collect();
+        comp_classes[cid].push((local_labels, count as f64));
+    }
+
+    #[inline(always)]
+    fn eff_usa_compact(local_idx: u32, a: &[f64]) -> f64 {
+        let i = local_idx as usize;
+        let st = i % 3;
+        let base = i - st;
+        match st {
+            0 => a[base] + a[base + 2],
+            1 => a[base + 1] + a[base + 2],
+            _ => a[base] + a[base + 1] + a[base + 2],
+        }
+    }
+
+    let mut rng = rand::rng();
+    let uni_prior = 1.0 / (num_alphas as f64);
+    let mut total_evals = 0u32;
+
+    for (cid, g_list) in comp_genes.iter().enumerate() {
+        let k = 3 * g_list.len();
+        work.resize(k);
+        let mut uniq = vec![0.0_f64; k];
+        for (lg, &g) in g_list.iter().enumerate() {
+            for st in 0..3u32 {
+                let li = 3 * lg + st as usize;
+                let global_idx = encode_usa(g, st);
+                let u = unique_count_of(global_idx);
+                uniq[li] = u;
+                work.t0[li] = match init_type {
+                    EmInitType::Uniform => uni_prior,
+                    EmInitType::Informative => (u + 0.5) * 1e-3,
+                    EmInitType::Random => rng.random::<f64>() + 1e-5,
+                };
+            }
+        }
+
+        let mut c_classes = std::mem::take(&mut comp_classes[cid]);
+        c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let step_comp = |a_in: &[f64], a_out: &mut [f64]| {
+            a_out.copy_from_slice(&uniq);
+            for (labels, count) in &c_classes {
+                let mut denom = 0.0_f64;
+                for &l in labels {
+                    denom += eff_usa_compact(l, a_in);
+                }
+                if denom > 0.0 {
+                    let inv = *count / denom;
+                    for &l in labels {
+                        a_out[l as usize] += eff_usa_compact(l, a_in) * inv;
+                    }
+                }
+            }
+        };
+
+        total_evals += run_squarem_compact(k, work, step_comp, None::<fn(&[f64]) -> Option<f64>>);
+
+        if do_last_round {
+            for v in &mut work.t0[..k] {
+                if *v < MIN_OUTPUT_ALPHA_F64 {
+                    *v = 0.0;
+                }
+            }
+            work.t1[..k].fill(0.0);
+            step_comp(&work.t0[..k], &mut work.t1[..k]);
+            work.t0[..k].copy_from_slice(&work.t1[..k]);
+        }
+
+        for (lg, &g) in g_list.iter().enumerate() {
+            for st in 0..3u32 {
+                emit(encode_usa(g, st), work.t0[3 * lg + st as usize]);
+            }
+        }
+    }
+
+    total_evals
+}
 
 #[derive(Copy, Clone)]
 pub enum EmInitType {
@@ -51,6 +646,7 @@ pub enum EmInitType {
 pub(crate) struct EmSubsetScratch {
     support: Vec<u32>,
     support_membership: Vec<bool>,
+    squarem: SquaremWork,
 }
 
 impl EmSubsetScratch {
@@ -58,6 +654,7 @@ impl EmSubsetScratch {
         Self {
             support: Vec::new(),
             support_membership: vec![false; num_alphas],
+            squarem: SquaremWork::default(),
         }
     }
 
@@ -110,6 +707,7 @@ impl EmSubsetScratch {
                 }
             }
         }
+        self.support.sort_unstable();
     }
 }
 
@@ -186,6 +784,20 @@ fn get_abundance_for(idx: u32, alphas_in: &[f32], usa_offset: (usize, usize)) ->
     }
 }
 
+#[cfg(test)]
+#[inline(always)]
+fn get_abundance_for_f64(idx: u32, alphas_in: &[f64], usa_offset: (usize, usize)) -> f64 {
+    let index = idx as usize;
+    if index >= usa_offset.1 {
+        alphas_in[index - usa_offset.0] + alphas_in[index - usa_offset.1] + alphas_in[index]
+    } else if index >= usa_offset.0 {
+        alphas_in[index + usa_offset.0] + alphas_in[index]
+    } else {
+        alphas_in[index + usa_offset.1] + alphas_in[index]
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn em_update_subset(
     alphas_in: &[f32],
     alphas_out: &mut [f32],
@@ -216,6 +828,38 @@ pub(crate) fn em_update_subset(
     }
 }
 
+#[cfg(test)]
+fn em_update_subset_f64(
+    alphas_in: &[f64],
+    alphas_out: &mut [f64],
+    eqclasses: &IndexedEqList,
+    cell_data: &[(u32, u32)],
+) {
+    for &(i, count) in cell_data {
+        if count == 0 {
+            continue;
+        }
+        let labels = eqclasses.refs_for_eqc(i);
+        if labels.len() > 1 {
+            let mut denominator = 0.0_f64;
+            for &label in labels {
+                denominator += alphas_in[label as usize];
+            }
+            if denominator > 0.0 {
+                let inv_denominator = (count as f64) / denominator;
+                for &label in labels {
+                    let index = label as usize;
+                    alphas_out[index] += alphas_in[index] * inv_denominator;
+                }
+            }
+        } else {
+            let tidx = labels.first().expect("can't extract labels");
+            alphas_out[*tidx as usize] += count as f64;
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn em_update_subset_usa(
     alphas_in: &[f32],
     alphas_out: &mut [f32],
@@ -243,6 +887,38 @@ pub(crate) fn em_update_subset_usa(
         } else {
             let tidx = labels.first().expect("can't extract labels");
             alphas_out[*tidx as usize] += *count as f32;
+        }
+    }
+}
+
+#[cfg(test)]
+fn em_update_subset_usa_f64(
+    alphas_in: &[f64],
+    alphas_out: &mut [f64],
+    eqclasses: &IndexedEqList,
+    cell_data: &[(u32, u32)],
+    usa_offsets: (usize, usize),
+) {
+    for &(i, count) in cell_data {
+        if count == 0 {
+            continue;
+        }
+        let labels = eqclasses.refs_for_eqc(i);
+        if labels.len() > 1 {
+            let mut denominator = 0.0_f64;
+            for &label in labels {
+                denominator += get_abundance_for_f64(label, alphas_in, usa_offsets);
+            }
+            if denominator > 0.0 {
+                let inv_denominator = (count as f64) / denominator;
+                for &label in labels {
+                    let eff = get_abundance_for_f64(label, alphas_in, usa_offsets);
+                    alphas_out[label as usize] += eff * inv_denominator;
+                }
+            }
+        } else {
+            let tidx = labels.first().expect("can't extract labels");
+            alphas_out[*tidx as usize] += count as f64;
         }
     }
 }
@@ -315,19 +991,18 @@ fn em_optimize_subset_impl(
     scratch: &mut EmSubsetScratch,
     support_is_prepared: bool,
 ) -> Vec<f32> {
-    let mut alphas_in: Vec<f32> = vec![0.0; num_alphas];
     let mut alphas_out: Vec<f32> = vec![0.0; num_alphas];
 
     let mut needs_em = false;
-    for (i, count) in cell_data {
-        let labels = eqclasses.refs_for_eqc(*i);
+    for &(i, count) in cell_data {
+        let labels = eqclasses.refs_for_eqc(i);
         if labels.len() == 1 {
             let idx = labels.first().expect("can't extract labels");
-            alphas_in[*idx as usize] += *count as f32;
+            alphas_out[*idx as usize] += count as f32;
             unique_evidence[*idx as usize] = true;
         } else {
-            for idx in labels {
-                no_ambiguity[*idx as usize] = false;
+            for &idx in labels {
+                no_ambiguity[idx as usize] = false;
             }
             needs_em = true;
         }
@@ -337,122 +1012,79 @@ fn em_optimize_subset_impl(
     // or there were no multi-mapping reads, then
     // we're done
     if only_unique || !needs_em {
-        return alphas_in;
+        return alphas_out;
     }
 
-    // The alpha vectors are dense over every gene (or every gene x status in
-    // USA mode), but a single cell only ever touches the handful of them that
-    // appear in its own equivalence classes. Walking all `num_alphas` entries
-    // once per EM iteration made the per-cell cost independent of the size of
-    // the cell: in USA mode, a run with 78,899 genes has 236,697 alpha values
-    // to compare per iteration even when a cell has only five equivalence
-    // classes.
-    //
-    // `support` is the set of indices this cell can touch. `em_update_subset`
-    // only writes to the labels of the cell's equivalence classes, and in USA
-    // mode `get_abundance_for` additionally *reads* the two sibling statuses of
-    // each label, so those are collected too: an index that is read but never
-    // written still has to be reset each iteration for the result to be
-    // identical to the dense version.
     if !support_is_prepared {
         scratch.prepare_support(eqclasses, cell_data, num_alphas, usa_offsets);
     }
-    let support = &scratch.support;
 
-    // fill in the alphas based on the initialization strategy
-    //
-    // All initialization modes need only the possible support. In particular,
-    // random values outside this set cannot occur in an update denominator or
-    // receive output mass, so omitting those independent draws does not change
-    // bootstrap semantics.
-    let mut rng = rand::rng();
-    let uni_prior = 1.0 / (num_alphas as f32);
-    for &index in support {
-        let item = &mut alphas_in[index as usize];
-        match init_type {
-            EmInitType::Uniform => {
-                *item = uni_prior;
-            }
-            EmInitType::Informative => {
-                *item = (*item + 0.5) * 1e-3;
-            }
-            EmInitType::Random => {
-                *item = rng.random::<f32>() + 1e-5;
-            }
+    // Collect exact f64 singleton counts for features that also appear in
+    // multi-label classes, then solve each connected component independently
+    // in L1-resident compact f64 slices.
+    let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+        HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+    for &(i, count) in cell_data {
+        if count == 0 {
+            continue;
+        }
+        let labels = eqclasses.refs_for_eqc(i);
+        if labels.len() == 1 {
+            *uniq_f64.entry(labels[0]).or_insert(0.0) += count as f64;
         }
     }
 
-    let mut it_num: u32 = 0;
-    let mut converged: bool = true;
-    // allow one last round of the EM after thresholding
-    // very small counts to 0.
-    let mut last_round: bool = false;
-
-    while it_num < MIN_ITER || (it_num < MAX_ITER && !converged) || last_round {
-        // perform one round of em update
-        match usa_offsets {
-            Some(otup) => {
-                em_update_subset_usa(&alphas_in, &mut alphas_out, eqclasses, cell_data, otup);
-            }
-            None => {
-                em_update_subset(&alphas_in, &mut alphas_out, eqclasses, cell_data);
-            }
+    let squarem = &mut scratch.squarem;
+    match usa_offsets {
+        Some(otup) => {
+            solve_usa_components(
+                eqclasses,
+                cell_data,
+                otup,
+                num_alphas,
+                init_type,
+                true,
+                squarem,
+                |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+                |idx, val| {
+                    alphas_out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                        0.0_f32
+                    } else {
+                        val as f32
+                    };
+                },
+            );
         }
-
-        converged = true;
-        let mut max_rel_diff = -f64::INFINITY;
-
-        for &index in support {
-            let index = index as usize;
-            if alphas_out[index] > ALPHA_CHECK_CUTOFF {
-                let diff = alphas_in[index] - alphas_out[index];
-                let rel_diff = diff.abs();
-
-                max_rel_diff = max_rel_diff.max(rel_diff as f64);
-
-                if rel_diff > REL_DIFF_TOLERANCE {
-                    converged = false;
-                }
-            } // end- in>out if
-
-            alphas_in[index] = alphas_out[index];
-            alphas_out[index] = 0.0_f32;
-        } //end-for
-
-        it_num += 1;
-
-        // if this was the last round
-        // then break the loop.
-        if last_round {
-            break;
-        }
-
-        // if we've run for at least the required number
-        // of iterations, and if we are converged
-        // then do one last round after filtering
-        // very small values.
-        if it_num >= MIN_ITER && converged {
-            for &index in support {
-                let alpha = &mut alphas_in[index as usize];
-                if *alpha < MIN_OUTPUT_ALPHA {
-                    *alpha = 0.0_f32;
-                }
-            }
-            last_round = true;
+        None => {
+            solve_standard_components(
+                cell_data
+                    .iter()
+                    .map(|&(eq_id, count)| (eqclasses.refs_for_eqc(eq_id), count)),
+                num_alphas,
+                init_type,
+                true,
+                squarem,
+                |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+                |idx, val| {
+                    alphas_out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                        0.0_f32
+                    } else {
+                        val as f32
+                    };
+                },
+            );
         }
     }
 
-    // update too small alphas; entries outside the support are still zero
-    for &index in support {
-        let alpha = &mut alphas_in[index as usize];
-        if *alpha < MIN_OUTPUT_ALPHA {
-            *alpha = 0.0_f32;
+    // Threshold any singleton-only entries below MIN_OUTPUT_ALPHA (e.g. 0.0).
+    for &idx in &scratch.support {
+        let a = &mut alphas_out[idx as usize];
+        if (*a as f64) < MIN_OUTPUT_ALPHA_F64 {
+            *a = 0.0_f32;
         }
     }
 
-    //let alphas_sum: f32 = alphas_in.iter().sum();
-    //assert!(alphas_sum > 0.0, "Alpha Sum too small");
-    alphas_in
+    alphas_out
 }
 
 pub fn em_update<P: EqClassPayload>(
@@ -484,6 +1116,74 @@ pub fn em_update<P: EqClassPayload>(
     }
 }
 
+#[cfg(test)]
+fn em_update_f64<P: EqClassPayload>(
+    alphas_in: &[f64],
+    alphas_out: &mut [f64],
+    eqclasses: &HashMap<Vec<u32>, P, ahash::RandomState>,
+) {
+    for (labels, payload) in eqclasses {
+        let count = payload.count();
+        if count == 0 {
+            continue;
+        }
+        if labels.len() > 1 {
+            let mut denominator = 0.0_f64;
+            for &label in labels {
+                denominator += alphas_in[label as usize];
+            }
+            if denominator > 0.0 {
+                let inv_denominator = (count as f64) / denominator;
+                for &label in labels {
+                    let index = label as usize;
+                    alphas_out[index] += alphas_in[index] * inv_denominator;
+                }
+            }
+        } else {
+            let tidx = labels.first().expect("can't extract labels");
+            alphas_out[*tidx as usize] += count as f64;
+        }
+    }
+}
+
+#[cfg(test)]
+fn loglik_hash_f64<P: EqClassPayload>(
+    alphas: &[f64],
+    support: &[u32],
+    eqclasses: &HashMap<Vec<u32>, P, ahash::RandomState>,
+) -> Option<f64> {
+    let mut sum_alpha = 0.0_f64;
+    for &idx in support {
+        let a = alphas[idx as usize];
+        if !a.is_finite() || a < 0.0 {
+            return None;
+        }
+        sum_alpha += a;
+    }
+    if sum_alpha <= 0.0 {
+        return None;
+    }
+    let mut ll = 0.0_f64;
+    let mut total_count = 0.0_f64;
+    for (labels, payload) in eqclasses {
+        let count = payload.count();
+        if count == 0 {
+            continue;
+        }
+        let c = count as f64;
+        total_count += c;
+        let mut denom = 0.0_f64;
+        for &label in labels {
+            denom += alphas[label as usize];
+        }
+        if denom <= 0.0 || !denom.is_finite() {
+            return None;
+        }
+        ll += c * denom.ln();
+    }
+    Some(ll - total_count * sum_alpha.ln())
+}
+
 pub fn em_optimize<P: EqClassPayload>(
     eqclasses: &HashMap<Vec<u32>, P, ahash::RandomState>,
     unique_evidence: &mut [bool],
@@ -493,110 +1193,81 @@ pub fn em_optimize<P: EqClassPayload>(
     only_unique: bool,
     _log: &slog::Logger,
 ) -> Vec<f32> {
-    let mut alphas_in: Vec<f32> = vec![0.0; num_alphas];
-    let mut alphas_out: Vec<f32> = vec![0.0; num_alphas];
+    let mut out: Vec<f32> = vec![0.0; num_alphas];
+    let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+        HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+    let mut needs_em = false;
 
     for (labels, payload) in eqclasses {
         let count = payload.count();
         if labels.len() == 1 {
-            let idx = labels.first().expect("can't extract labels");
-            alphas_in[*idx as usize] += count as f32;
-            unique_evidence[*idx as usize] = true;
+            let idx = *labels.first().expect("can't extract labels");
+            let v = uniq_f64.entry(idx).or_insert(0.0);
+            *v += count as f64;
+            out[idx as usize] = *v as f32;
+            unique_evidence[idx as usize] = true;
         } else {
-            for idx in labels {
-                no_ambiguity[*idx as usize] = false;
+            needs_em = true;
+            for &idx in labels {
+                no_ambiguity[idx as usize] = false;
             }
         }
     }
 
-    if only_unique {
-        return alphas_in;
-    }
-
-    // fill in the alphas based on the initialization strategy
-    let mut rng = rand::rng();
-    let uni_prior = 1.0 / (num_alphas as f32);
-    for item in alphas_in.iter_mut().take(num_alphas) {
-        match init_type {
-            EmInitType::Uniform => {
-                *item = uni_prior;
-            }
-            EmInitType::Informative => {
-                *item = (*item + 0.5) * 1e-3;
-            }
-            EmInitType::Random => {
-                *item = rng.random::<f32>() + 1e-5;
-            }
-        }
-    }
-
-    // TODO: is it even necessary?
-    //alphas_in.iter_mut().for_each(|alpha| *alpha *= 1e-3);
-
-    let mut it_num: u32 = 0;
-    let mut converged: bool = true;
-    while it_num < MIN_ITER || (it_num < MAX_ITER && !converged) {
-        // perform one round of em update
-        em_update(&alphas_in, &mut alphas_out, eqclasses);
-
-        converged = true;
-        let mut max_rel_diff = -f64::INFINITY;
-
-        for index in 0..num_alphas {
-            if alphas_out[index] > ALPHA_CHECK_CUTOFF {
-                let diff = alphas_in[index] - alphas_out[index];
-                let rel_diff = diff.abs();
-
-                max_rel_diff = match rel_diff > max_rel_diff as f32 {
-                    true => rel_diff as f64,
-                    false => max_rel_diff,
-                };
-
-                if rel_diff > REL_DIFF_TOLERANCE {
-                    converged = false;
+    if only_unique || !needs_em {
+        if !only_unique {
+            for (&idx, &v) in &uniq_f64 {
+                if v < MIN_OUTPUT_ALPHA_F64 {
+                    out[idx as usize] = 0.0_f32;
                 }
-            } // end- in>out if
-
-            alphas_in[index] = alphas_out[index];
-            alphas_out[index] = 0.0_f32;
-        } //end-for
-
-        it_num += 1;
+            }
+        }
+        return out;
     }
 
-    // update too small alphas
-    alphas_in.iter_mut().for_each(|alpha| {
-        if *alpha < MIN_OUTPUT_ALPHA {
-            *alpha = 0.0_f32;
-        }
-    });
-    //let alphas_sum: f32 = alphas_in.iter().sum();
-    //assert!(alphas_sum > 0.0, "Alpha Sum too small");
-    /*
-    info!(log,
-    "Total Molecules after EM {}",
-    alphas_sum
+    let mut work = SquaremWork::default();
+    solve_standard_components(
+        eqclasses
+            .iter()
+            .map(|(labels, payload)| (labels.as_slice(), payload.count())),
+        num_alphas,
+        init_type,
+        false,
+        &mut work,
+        |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+        |idx, val| {
+            out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                0.0_f32
+            } else {
+                val as f32
+            };
+        },
     );
-    */
-    alphas_in
+
+    for (&idx, &v) in &uniq_f64 {
+        if v < MIN_OUTPUT_ALPHA_F64 && (out[idx as usize] as f64) < MIN_OUTPUT_ALPHA_F64 {
+            out[idx as usize] = 0.0_f32;
+        }
+    }
+    out
 }
 
 /// One cell's counts on a feature axis (genes, or probes at probe level),
 /// held by a worker and reused for every cell it resolves.
 ///
-/// `em_optimize` allocates, initializes and scans vectors over the whole axis
-/// for every cell, and the caller then scans the result again to find the
-/// nonzero entries, although a cell only touches the features its own
-/// equivalence classes name. Here `values` (and, once the EM has run, `scratch`)
-/// span the axis once per worker, and every per-cell pass walks only `support`:
-/// the features this cell's classes name. Between cells, both vectors are zero
-/// outside `support`. Every method that starts a cell (`reset`, `unique_counts`,
-/// `em`, and the resolvers that fill a `SparseCellCounts`) forgets the previous
-/// one first.
+/// `em_optimize` allocates and scans a dense output vector over the whole axis
+/// for every cell, although a cell only touches the features its own
+/// equivalence classes name. Here `values` spans the axis once per worker, and
+/// every per-cell pass walks only `support`: the features this cell's classes
+/// name. Ambiguous equivalence classes are decomposed into independent
+/// connected components and solved in compact L1-resident `f64` SQUAREM
+/// buffers. Every method that starts a cell (`reset`, `unique_counts`, `em`,
+/// and the resolvers that fill a `SparseCellCounts`) forgets the previous one
+/// first.
 #[derive(Default)]
 pub struct SparseCellCounts {
     values: Vec<f32>,
-    scratch: Vec<f32>,
+    squarem: SquaremWork,
     in_support: Vec<bool>,
     support: Vec<u32>,
 }
@@ -649,13 +1320,8 @@ impl SparseCellCounts {
     /// Forgets the previous cell and runs `em_optimize(.., only_unique = false)`
     /// over this cell's support, on an axis of `num_alphas` features.
     ///
-    /// A feature outside the support appears in no class: `em_update` never
-    /// reads or writes it, so the dense version zeroes it in the first
-    /// iteration (there are always at least `MIN_ITER`) whatever its initial
-    /// value. Within the support, every step is the dense version's, in the
-    /// same order, so for the uniform and informative initializations the
-    /// result is bit-identical. A random initialization draws one value per
-    /// supported feature instead of one per feature.
+    /// For uniform and informative initializations the result is bit-identical
+    /// to `em_optimize`.
     pub fn em<P: EqClassPayload>(
         &mut self,
         eqclasses: &HashMap<Vec<u32>, P, ahash::RandomState>,
@@ -663,67 +1329,60 @@ impl SparseCellCounts {
         num_alphas: usize,
     ) {
         self.reset(num_alphas);
-        // Only the EM needs the second vector; it stays zero between cells.
-        self.scratch.resize(num_alphas, 0.0);
+
+        let mut needs_em = false;
+        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
         for (labels, payload) in eqclasses {
             if let [index] = labels[..] {
-                self.add(index as usize, payload.count() as f32);
+                let v = uniq_f64.entry(index).or_insert(0.0);
+                *v += payload.count() as f64;
+                self.mark(index as usize);
+                self.values[index as usize] = *v as f32;
             } else {
+                needs_em = true;
                 for &index in labels {
                     self.mark(index as usize);
                 }
             }
         }
 
+        if !needs_em {
+            for &index in &self.support {
+                let i = index as usize;
+                if (self.values[i] as f64) < MIN_OUTPUT_ALPHA_F64 {
+                    self.values[i] = 0.0_f32;
+                }
+            }
+            return;
+        }
+
         let Self {
-            values: alphas_in,
-            scratch: alphas_out,
-            support,
-            ..
+            values, squarem, ..
         } = self;
 
-        let mut rng = rand::rng();
-        let uni_prior = 1.0 / (num_alphas as f32);
-        for &index in support.iter() {
-            let item = &mut alphas_in[index as usize];
-            match init_type {
-                EmInitType::Uniform => {
-                    *item = uni_prior;
-                }
-                EmInitType::Informative => {
-                    *item = (*item + 0.5) * 1e-3;
-                }
-                EmInitType::Random => {
-                    *item = rng.random::<f32>() + 1e-5;
-                }
-            }
-        }
+        solve_standard_components(
+            eqclasses
+                .iter()
+                .map(|(labels, payload)| (labels.as_slice(), payload.count())),
+            num_alphas,
+            init_type,
+            false,
+            squarem,
+            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+            |idx, val| {
+                values[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                    0.0_f32
+                } else {
+                    val as f32
+                };
+            },
+        );
 
-        let mut it_num: u32 = 0;
-        let mut converged: bool = true;
-        while it_num < MIN_ITER || (it_num < MAX_ITER && !converged) {
-            em_update(alphas_in, alphas_out, eqclasses);
-
-            converged = true;
-            for &index in support.iter() {
-                let index = index as usize;
-                if alphas_out[index] > ALPHA_CHECK_CUTOFF {
-                    let rel_diff = (alphas_in[index] - alphas_out[index]).abs();
-                    if rel_diff > REL_DIFF_TOLERANCE {
-                        converged = false;
-                    }
-                }
-                alphas_in[index] = alphas_out[index];
-                alphas_out[index] = 0.0_f32;
-            }
-
-            it_num += 1;
-        }
-
-        for &index in support.iter() {
-            let alpha = &mut alphas_in[index as usize];
-            if *alpha < MIN_OUTPUT_ALPHA {
-                *alpha = 0.0_f32;
+        for &index in &self.support {
+            let i = index as usize;
+            if (self.values[i] as f64) < MIN_OUTPUT_ALPHA_F64 {
+                self.values[i] = 0.0_f32;
             }
         }
     }
@@ -1126,91 +1785,193 @@ pub fn em_optimize_long_read<P: EqClassPayload>(
     only_unique: bool,
     _log: &slog::Logger,
 ) -> Vec<f32> {
-    let mut alphas_in: Vec<f32> = vec![0.0; num_alphas];
-    let mut alphas_out: Vec<f32> = vec![0.0; num_alphas];
+    let mut out: Vec<f32> = vec![0.0; num_alphas];
+    let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+        HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+    let mut needs_em = false;
 
     for (labels, payload) in eqclasses_prob {
         if labels.len() == 1 {
-            let idx = labels.first().expect("can't extract labels");
-            alphas_in[*idx as usize] += payload.count() as f32;
-            unique_evidence[*idx as usize] = true;
+            let idx = *labels.first().expect("can't extract labels");
+            let v = uniq_f64.entry(idx).or_insert(0.0);
+            *v += payload.count() as f64;
+            out[idx as usize] = *v as f32;
+            unique_evidence[idx as usize] = true;
         } else {
-            for idx in labels {
-                no_ambiguity[*idx as usize] = false;
+            needs_em = true;
+            for &idx in labels {
+                no_ambiguity[idx as usize] = false;
             }
         }
     }
 
-    if only_unique {
-        return alphas_in;
-    }
-
-    // fill in the alphas based on the initialization strategy
-    let mut rng = rand::rng();
-    let uni_prior = 1.0 / (num_alphas as f32);
-    for item in alphas_in.iter_mut().take(num_alphas) {
-        match init_type {
-            EmInitType::Uniform => {
-                *item = uni_prior;
-            }
-            EmInitType::Informative => {
-                *item = (*item + 0.5) * 1e-3;
-            }
-            EmInitType::Random => {
-                *item = rng.random::<f32>() + 1e-5;
-            }
-        }
-    }
-
-    // TODO: is it even necessary?
-    //alphas_in.iter_mut().for_each(|alpha| *alpha *= 1e-3);
-
-    let mut it_num: u32 = 0;
-    let mut converged: bool = true;
-    while it_num < MIN_ITER || (it_num < MAX_ITER && !converged) {
-        // perform one round of em update
-        em_update_long_read(&alphas_in, &mut alphas_out, eqclasses_prob);
-
-        converged = true;
-        let mut max_rel_diff = -f64::INFINITY;
-
-        for index in 0..num_alphas {
-            if alphas_out[index] > ALPHA_CHECK_CUTOFF {
-                let diff = alphas_in[index] - alphas_out[index];
-                let rel_diff = diff.abs();
-
-                max_rel_diff = match rel_diff > max_rel_diff as f32 {
-                    true => rel_diff as f64,
-                    false => max_rel_diff,
-                };
-
-                if rel_diff > REL_DIFF_TOLERANCE {
-                    converged = false;
+    if only_unique || !needs_em {
+        if !only_unique {
+            for (&idx, &v) in &uniq_f64 {
+                if v < MIN_OUTPUT_ALPHA_F64 {
+                    out[idx as usize] = 0.0_f32;
                 }
-            } // end- in>out if
-
-            alphas_in[index] = alphas_out[index];
-            alphas_out[index] = 0.0_f32;
-        } //end-for
-
-        it_num += 1;
+            }
+        }
+        return out;
     }
 
-    // update too small alphas
-    alphas_in.iter_mut().for_each(|alpha| {
-        if *alpha < MIN_OUTPUT_ALPHA {
-            *alpha = 0.0_f32;
+    // Precompute per-class mean alignment probabilities in f64 once and
+    // decompose multi-label classes into independent connected components.
+    let mut multi: Vec<(&[u32], f64, Vec<f64>)> = Vec::new();
+    let mut feats: Vec<u32> = Vec::new();
+    for (labels, payload) in eqclasses_prob {
+        let count = payload.count();
+        if count == 0 || labels.len() <= 1 {
+            continue;
         }
-    });
-    //let alphas_sum: f32 = alphas_in.iter().sum();
-    //assert!(alphas_sum > 0.0, "Alpha Sum too small");
-    /*
-    info!(log,
-    "Total Molecules after EM {}",
-    alphas_sum
-    );
-    */
-    alphas_in
+        let probs = payload.probs();
+        let mut avg_probs = Vec::with_capacity(labels.len());
+        for tx_idx in 0..labels.len() {
+            let sum_prob: f64 = (0..count as usize).map(|i| probs[i][tx_idx]).sum();
+            avg_probs.push(sum_prob / count as f64);
+        }
+        feats.extend_from_slice(labels);
+        multi.push((labels.as_slice(), count as f64, avg_probs));
+    }
+    if multi.is_empty() {
+        return out;
+    }
+
+    feats.sort_unstable();
+    feats.dedup();
+    let n_feats = feats.len();
+
+    let mut parent: Vec<u32> = (0..n_feats as u32).collect();
+    for (labels, _, _) in &multi {
+        let first = feats.binary_search(&labels[0]).unwrap() as u32;
+        for &l in &labels[1..] {
+            let idx = feats.binary_search(&l).unwrap() as u32;
+            uf_union(&mut parent, first, idx);
+        }
+    }
+
+    let mut comp_id_of_root = vec![u32::MAX; n_feats];
+    let mut comp_of_feat = vec![0u32; n_feats];
+    let mut comp_local_idx = vec![0u32; n_feats];
+    let mut comp_feats: Vec<Vec<u32>> = Vec::new();
+    for i in 0..n_feats {
+        let root = uf_find(&mut parent, i as u32) as usize;
+        let cid = if comp_id_of_root[root] == u32::MAX {
+            let id = comp_feats.len() as u32;
+            comp_id_of_root[root] = id;
+            comp_feats.push(Vec::new());
+            id
+        } else {
+            comp_id_of_root[root]
+        };
+        comp_of_feat[i] = cid;
+        comp_local_idx[i] = comp_feats[cid as usize].len() as u32;
+        comp_feats[cid as usize].push(feats[i]);
+    }
+
+    type WeightedCompClass = (Vec<u32>, f64, Vec<f64>);
+    let mut comp_classes: Vec<Vec<WeightedCompClass>> = vec![Vec::new(); comp_feats.len()];
+    for (labels, count, avg_probs) in multi {
+        let first_idx = feats.binary_search(&labels[0]).unwrap();
+        let cid = comp_of_feat[first_idx] as usize;
+        let local_labels: Vec<u32> = labels
+            .iter()
+            .map(|l| comp_local_idx[feats.binary_search(l).unwrap()])
+            .collect();
+        comp_classes[cid].push((local_labels, count, avg_probs));
+    }
+
+    let mut rng = rand::rng();
+    let uni_prior = 1.0 / (num_alphas as f64);
+    let mut work = SquaremWork::default();
+
+    for (cid, g_feats) in comp_feats.iter().enumerate() {
+        let k = g_feats.len();
+        work.resize(k);
+        let mut uniq = vec![0.0_f64; k];
+        for (li, &gf) in g_feats.iter().enumerate() {
+            let u = uniq_f64.get(&gf).copied().unwrap_or(0.0);
+            uniq[li] = u;
+            work.t0[li] = match init_type {
+                EmInitType::Uniform => uni_prior,
+                EmInitType::Informative => (u + 0.5) * 1e-3,
+                EmInitType::Random => rng.random::<f64>() + 1e-5,
+            };
+        }
+
+        let mut c_classes = std::mem::take(&mut comp_classes[cid]);
+        c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        run_squarem_compact(
+            k,
+            &mut work,
+            |a_in, a_out| {
+                a_out.copy_from_slice(&uniq);
+                for (labels, count, avg_probs) in &c_classes {
+                    let mut denom = 0.0_f64;
+                    for (&l, &w) in labels.iter().zip(avg_probs.iter()) {
+                        denom += a_in[l as usize] * w;
+                    }
+                    if denom > 0.0 {
+                        let inv = *count / denom;
+                        for (&l, &w) in labels.iter().zip(avg_probs.iter()) {
+                            let i = l as usize;
+                            a_out[i] += a_in[i] * w * inv;
+                        }
+                    }
+                }
+            },
+            Some(|a: &[f64]| {
+                let mut sum_a = 0.0_f64;
+                for &v in a {
+                    if !v.is_finite() || v < 0.0 {
+                        return None;
+                    }
+                    sum_a += v;
+                }
+                if sum_a <= 0.0 {
+                    return None;
+                }
+                let mut ll = 0.0_f64;
+                let mut total_c = 0.0_f64;
+                for (li, &u) in uniq.iter().enumerate() {
+                    if u > 0.0 {
+                        let v = a[li];
+                        if v <= 0.0 {
+                            return None;
+                        }
+                        total_c += u;
+                        ll += u * v.ln();
+                    }
+                }
+                for (labels, count, avg_probs) in &c_classes {
+                    total_c += *count;
+                    let denom: f64 = labels
+                        .iter()
+                        .zip(avg_probs.iter())
+                        .map(|(&l, &w)| a[l as usize] * w)
+                        .sum();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        return None;
+                    }
+                    ll += *count * denom.ln();
+                }
+                Some(ll - total_c * sum_a.ln())
+            }),
+        );
+
+        for (li, &gf) in g_feats.iter().enumerate() {
+            let val = work.t0[li];
+            out[gf as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                0.0_f32
+            } else {
+                val as f32
+            };
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -1238,15 +1999,30 @@ mod tests {
         only_unique: bool,
         usa_offsets: Option<(usize, usize)>,
     ) -> Vec<f32> {
-        let mut alphas_in = vec![0.0; num_alphas];
-        let mut alphas_out = vec![0.0; num_alphas];
+        let mut alphas_in = vec![0.0_f64; num_alphas];
+        let mut alphas_out = vec![0.0_f64; num_alphas];
+        let mut active = vec![false; num_alphas];
 
         let mut needs_em = false;
-        for (eq_id, count) in cell_data {
-            let labels = eqclasses.refs_for_eqc(*eq_id);
+        for &(eq_id, count) in cell_data {
+            let labels = eqclasses.refs_for_eqc(eq_id);
+            for &index in labels {
+                let i = index as usize;
+                active[i] = true;
+                if let Some((unspliced_offset, ambig_offset)) = usa_offsets {
+                    if i >= ambig_offset {
+                        active[i - unspliced_offset] = true;
+                        active[i - ambig_offset] = true;
+                    } else if i >= unspliced_offset {
+                        active[i + unspliced_offset] = true;
+                    } else {
+                        active[i + ambig_offset] = true;
+                    }
+                }
+            }
             if labels.len() == 1 {
                 let index = labels[0] as usize;
-                alphas_in[index] += *count as f32;
+                alphas_in[index] += count as f64;
                 unique_evidence[index] = true;
             } else {
                 for &index in labels {
@@ -1257,10 +2033,10 @@ mod tests {
         }
 
         if only_unique || !needs_em {
-            return alphas_in;
+            return alphas_in.into_iter().map(|x| x as f32).collect();
         }
 
-        let uniform_prior = 1.0 / num_alphas as f32;
+        let uniform_prior = 1.0 / num_alphas as f64;
         for alpha in &mut alphas_in {
             match init_type {
                 EmInitType::Uniform => *alpha = uniform_prior,
@@ -1269,48 +2045,54 @@ mod tests {
             }
         }
 
-        let mut iteration = 0;
-        let mut converged = true;
-        let mut last_round = false;
-        while iteration < MIN_ITER || (iteration < MAX_ITER && !converged) || last_round {
+        // Independent dense f64 plain-EM oracle run to tight convergence (1e-9).
+        let _ = active;
+        for _ in 0..10_000 {
+            alphas_out.fill(0.0);
             match usa_offsets {
-                Some(offsets) => {
-                    em_update_subset_usa(&alphas_in, &mut alphas_out, eqclasses, cell_data, offsets)
-                }
-                None => em_update_subset(&alphas_in, &mut alphas_out, eqclasses, cell_data),
+                Some(offsets) => em_update_subset_usa_f64(
+                    &alphas_in,
+                    &mut alphas_out,
+                    eqclasses,
+                    cell_data,
+                    offsets,
+                ),
+                None => em_update_subset_f64(&alphas_in, &mut alphas_out, eqclasses, cell_data),
             }
-
-            converged = true;
-            for index in 0..num_alphas {
-                if alphas_out[index] > ALPHA_CHECK_CUTOFF
-                    && (alphas_in[index] - alphas_out[index]).abs() > REL_DIFF_TOLERANCE
-                {
-                    converged = false;
-                }
-                alphas_in[index] = alphas_out[index];
-                alphas_out[index] = 0.0;
-            }
-            iteration += 1;
-
-            if last_round {
+            let max_diff = alphas_in
+                .iter()
+                .zip(&alphas_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            alphas_in.copy_from_slice(&alphas_out);
+            if max_diff < 1e-9 {
                 break;
-            }
-            if iteration >= MIN_ITER && converged {
-                for alpha in &mut alphas_in {
-                    if *alpha < MIN_OUTPUT_ALPHA {
-                        *alpha = 0.0;
-                    }
-                }
-                last_round = true;
             }
         }
 
         for alpha in &mut alphas_in {
-            if *alpha < MIN_OUTPUT_ALPHA {
+            if *alpha < MIN_OUTPUT_ALPHA_F64 {
                 *alpha = 0.0;
             }
         }
-        alphas_in
+        alphas_out.fill(0.0);
+        match usa_offsets {
+            Some(offsets) => {
+                em_update_subset_usa_f64(&alphas_in, &mut alphas_out, eqclasses, cell_data, offsets)
+            }
+            None => em_update_subset_f64(&alphas_in, &mut alphas_out, eqclasses, cell_data),
+        }
+
+        alphas_out
+            .into_iter()
+            .map(|alpha| {
+                if alpha < MIN_OUTPUT_ALPHA_F64 {
+                    0.0_f32
+                } else {
+                    alpha as f32
+                }
+            })
+            .collect()
     }
 
     fn assert_sparse_matches_dense(
@@ -1347,7 +2129,12 @@ mod tests {
             usa_offsets,
         );
 
-        assert_eq!(sparse, dense);
+        for (i, (&s, &d)) in sparse.iter().zip(&dense).enumerate() {
+            assert!(
+                (s - d).abs() <= 1e-3,
+                "mismatch at feature {i}: sparse={s} vs dense_oracle={d} (full sparse={sparse:?}, dense={dense:?})"
+            );
+        }
         assert_eq!(sparse_unique, dense_unique);
         assert_eq!(sparse_no_ambiguity, dense_no_ambiguity);
         sparse
@@ -1640,5 +2427,196 @@ mod tests {
             crate::utils::extract_counts_sparse(&eqc, num_counts, &mut sparse);
             assert_eq!(bits(&sparse.to_dense()), bits(&dense), "{classes:?}");
         }
+    }
+
+    /// Plain legacy f32 EM (100-iteration cap, 1e-2 stopping tol) for
+    /// head-to-head convergence/accuracy comparison against monotone f64 SQUAREM.
+    fn legacy_plain_f32_em<P: EqClassPayload>(
+        eqclasses: &HashMap<Vec<u32>, P, ahash::RandomState>,
+        num_alphas: usize,
+    ) -> (Vec<f64>, u32) {
+        let mut a_in = vec![1.0_f32 / num_alphas as f32; num_alphas];
+        let mut a_out = vec![0.0_f32; num_alphas];
+        let mut it = 0u32;
+        let mut converged = false;
+        while it < 2 || (it < 100 && !converged) {
+            em_update(&a_in, &mut a_out, eqclasses);
+            converged = true;
+            for i in 0..num_alphas {
+                if a_out[i] > 1e-2 && (a_in[i] - a_out[i]).abs() > 1e-2 {
+                    converged = false;
+                }
+                a_in[i] = a_out[i];
+                a_out[i] = 0.0;
+            }
+            it += 1;
+        }
+        (a_in.into_iter().map(|x| x as f64).collect(), it)
+    }
+
+    #[test]
+    fn squarem_beats_legacy_f32_em_on_stiff_paralog_problem() {
+        // Stiff paralog pair + chain: gene 0 has 1 unique UMI, gene 1 has 0
+        // unique UMIs, and {0, 1} has 5,000 shared UMIs (true MLE is [5001, 0]),
+        // alongside an overlapping chain {2,3}, {3,4}, {4,5} with weak anchors.
+        let eqc = cell_eqc(&[
+            (&[0], 1),
+            (&[0, 1], 5000),
+            (&[2], 2),
+            (&[2, 3], 400),
+            (&[3, 4], 400),
+            (&[4, 5], 400),
+            (&[5], 1),
+        ]);
+        let num_alphas = 6;
+        let support: Vec<u32> = (0..num_alphas as u32).collect();
+
+        // Exact oracle: 200,000 plain f64 EM iterations (needed because
+        // (5000/5001)^50000 * 2500 is still ~0.114 away from the MLE!).
+        let mut oracle = vec![1.0_f64 / num_alphas as f64; num_alphas];
+        let mut scratch = vec![0.0_f64; num_alphas];
+        for _ in 0..200_000 {
+            em_update_f64(&oracle, &mut scratch, &eqc);
+            oracle.copy_from_slice(&scratch);
+            scratch.fill(0.0);
+        }
+
+        let (legacy, legacy_iters) = legacy_plain_f32_em(&eqc, num_alphas);
+
+        let mut sq = vec![0.0_f64; num_alphas];
+        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+        for (labels, payload) in &eqc {
+            if labels.len() == 1 {
+                *uniq_f64.entry(labels[0]).or_insert(0.0) += payload.count() as f64;
+                sq[labels[0] as usize] += payload.count() as f64;
+            }
+        }
+        let mut work = SquaremWork::default();
+        let sq_evals = solve_standard_components(
+            eqc.iter()
+                .map(|(labels, payload)| (labels.as_slice(), payload.count())),
+            num_alphas,
+            EmInitType::Uniform,
+            false,
+            &mut work,
+            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+            |idx, val| sq[idx as usize] = val,
+        );
+
+        let l1_legacy: f64 = legacy.iter().zip(&oracle).map(|(a, b)| (a - b).abs()).sum();
+        let l1_sq: f64 = sq.iter().zip(&oracle).map(|(a, b)| (a - b).abs()).sum();
+        let ll_legacy = loglik_hash_f64(&legacy, &support, &eqc).unwrap();
+        let ll_sq = loglik_hash_f64(&sq, &support, &eqc).unwrap();
+
+        assert!(
+            ll_sq > ll_legacy,
+            "SQUAREM log-likelihood ({ll_sq}) should exceed legacy f32 EM ({ll_legacy})"
+        );
+        assert!(
+            l1_sq < 0.05 && l1_sq * 1000.0 < l1_legacy,
+            "SQUAREM L1 error ({l1_sq:.6}, {sq_evals} evals) should be >1000x smaller than legacy f32 EM ({l1_legacy:.4}, {legacy_iters} iters)"
+        );
+        // Total molecule mass must be conserved.
+        let total_sq: f64 = sq.iter().sum();
+        assert!((total_sq - 6204.0).abs() < 1e-6, "mass drift: {total_sq}");
+    }
+
+    #[test]
+    fn squarem_usa_converges_to_fixed_point_and_conserves_mass() {
+        // 3 genes x {S, U, A} = 9 states; stiff shared S/U/A classes.
+        let eqclasses = eq_list(
+            3,
+            &[&[0], &[0, 1], &[3, 4], &[6, 7], &[0, 4, 8], &[2, 5, 8]],
+        );
+        let cell_data = [(0, 2), (1, 1000), (2, 500), (3, 500), (4, 200), (5, 300)];
+        let usa_offsets = (3, 6);
+        let num_alphas = 9;
+
+        let mut a = vec![0.0_f64; num_alphas];
+        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+        for &(eq_id, count) in &cell_data {
+            let labels = eqclasses.refs_for_eqc(eq_id);
+            if labels.len() == 1 {
+                *uniq_f64.entry(labels[0]).or_insert(0.0) += count as f64;
+                a[labels[0] as usize] += count as f64;
+            }
+        }
+        let mut work = SquaremWork::default();
+        let _evals = solve_usa_components(
+            &eqclasses,
+            &cell_data,
+            usa_offsets,
+            num_alphas,
+            EmInitType::Uniform,
+            false,
+            &mut work,
+            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
+            |idx, val| a[idx as usize] = val,
+        );
+
+        // Verify fixed-point residual and mass conservation.
+        let total: f64 = a.iter().sum();
+        assert!((total - 2502.0).abs() < 1e-6, "USA mass drift: {total}");
+        let mut out = vec![0.0_f64; num_alphas];
+        em_update_subset_usa_f64(&a, &mut out, &eqclasses, &cell_data, usa_offsets);
+        let max_res = a
+            .iter()
+            .zip(&out)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_res <= REL_DIFF_TOLERANCE_F64 * 2.0,
+            "USA fixed-point residual too large: {max_res}"
+        );
+    }
+
+    #[test]
+    fn squarem_long_read_weighted_em_converges_and_conserves_mass() {
+        let mut eqc: HashMap<Vec<u32>, crate::utils::LongReadEqClassPayload, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+        // Unique support on tx 0, weighted ambiguous class {0, 1} favoring tx 0 (0.8 vs 0.2)
+        // and stiff ambiguous class {1, 2}.
+        eqc.insert(
+            vec![0],
+            crate::utils::LongReadEqClassPayload::new_from_count(1, 5),
+        );
+        let mut p01 = crate::utils::LongReadEqClassPayload::new(2);
+        for _ in 0..500 {
+            p01.inc();
+            p01.add_probs(&[0.8, 0.2]);
+        }
+        eqc.insert(vec![0, 1], p01);
+        let mut p12 = crate::utils::LongReadEqClassPayload::new(2);
+        for _ in 0..200 {
+            p12.inc();
+            p12.add_probs(&[0.6, 0.4]);
+        }
+        eqc.insert(vec![1, 2], p12);
+
+        let mut unique = vec![false; 4];
+        let mut no_ambig = vec![true; 4];
+        let res = em_optimize_long_read(
+            &eqc,
+            &mut unique,
+            &mut no_ambig,
+            EmInitType::Uniform,
+            4,
+            false,
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        );
+        let total: f32 = res.iter().sum();
+        assert!((total - 705.0).abs() < 0.1, "long-read mass drift: {total}");
+        // Verify fixed point against analytical solution (~[439.34, 265.66, 0.0, 0.0]):
+        // tx 2 loses all mass to tx 1 (weight 0.6 vs 0.4 plus {0,1} support on tx 1),
+        // and tx 0 / tx 1 satisfy a0 = 5 + 500*(0.8*a0)/(0.8*a0 + 0.2*a1).
+        let a0 = res[0] as f64;
+        let a1 = res[1] as f64;
+        let expected_a0 = 5.0 + 500.0 * (0.8 * a0) / (0.8 * a0 + 0.2 * a1);
+        assert!(
+            (a0 - expected_a0).abs() < 1e-2 && res[2] == 0.0 && res[3] == 0.0,
+            "long-read result did not match weighted MLE fixed point: {res:?} (expected a0={expected_a0:.4})"
+        );
     }
 }
