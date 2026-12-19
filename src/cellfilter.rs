@@ -15,6 +15,11 @@ use crate::correction_plan::{BarcodeCorrection, CellCorrectionScope, CorrectionP
 use crate::correction_spool::{DeferredPairSpool, SpoolStats};
 use crate::diagnostics;
 use crate::knee_finding;
+use crate::lbf_deconv::{
+    DEFAULT_MIN_PARENT_READS, LbfDeconvConfig, LbfDeconvResult, resolve_umi_len,
+    run_lbf_deconvolution_from_rad,
+};
+use crate::prog_opts::CellBarcodeCorrectionStrategy;
 use crate::prog_opts::GenPermitListOpts;
 use crate::prog_opts::SampleBarcodeOri;
 use crate::utils as afutils;
@@ -32,7 +37,7 @@ use libradicl::rad_types::{self, RadType, TagMap, TagSection};
 use libradicl::record::{
     AlevinFryReadRecordWithPosition, CollatableMappedRecord, ConvertiblePrimitiveInteger,
     HierarchicallyCollatable, KnownSize, MappedRecord, MultiBarcodeReadRecord,
-    MultiBarcodeRecordContext, RecordContext, ScLongReadRecord,
+    MultiBarcodeRecordContext, RecordContext, ScLongReadRecord, UmiTaggedRecord,
 };
 use libradicl::{chunk, record::AlevinFryReadRecord};
 use needletail::bitkmer::*;
@@ -541,7 +546,8 @@ fn process_unfiltered(
 
 #[allow(clippy::unnecessary_unwrap, clippy::too_many_arguments)]
 fn process_filtered(
-    hm: DashMap<u64, u64, ahash::RandomState>,
+    hm: HashMap<u64, u64, ahash::RandomState>,
+    lbf_result: Option<LbfDeconvResult>,
     file_tag_map: &rad_types::TagMap,
     read_tags: &TagSection,
     filter_meth: &CellFilterMethod,
@@ -554,7 +560,6 @@ fn process_filtered(
     log: &slog::Logger,
     gpl_opts: &GenPermitListOpts,
 ) -> anyhow::Result<u64> {
-    let hm: HashMap<u64, u64, ahash::RandomState> = hm.into_iter().collect();
     // Cell barcode length: prefer the declared Barcode role's `len`, falling back
     // to the `cblen` file tag (shared resolver, warns on disagreement). Replaces a
     // bare `expect` so a role-only RAD without a `cblen` tag is usable.
@@ -565,47 +570,155 @@ fn process_filtered(
         "cell barcode",
         log,
     )?;
-    if matches!(filter_meth, CellFilterMethod::KneeFinding)
-        && (1..MIN_KNEE_BARCODES).contains(&hm.len())
-    {
-        bail!(
-            "knee finding needs at least {} distinct cell barcodes, but only {} were observed; check the mapping rate and the chemistry, or select cells with --force-cells, --expect-cells or --unfiltered-pl instead",
-            MIN_KNEE_BARCODES,
-            hm.len()
-        );
-    }
-    let mut valid_barcodes = select_retained_barcodes(&hm, filter_meth, 0, barcode_len, log);
-    valid_barcodes.sort_unstable();
-    valid_barcodes.dedup();
-    info!(
-        log,
-        "filtering selected {} retained barcode targets",
-        valid_barcodes.len()
-    );
-
     let spec = gpl_opts.cell_correction_spec(barcode_len as u8, false);
     warn_for_shift_frequency(spec, "cell", log);
-    let correction_index = CorrectionIndex::new(
-        spec,
-        valid_barcodes.iter().map(|&barcode| RetainedSource {
-            source: barcode,
-            target: barcode,
-            exact_count: hm.get(&barcode).copied().unwrap_or(0),
-        }),
-    )?;
-    let (correction_table, target_counts) = correction_index
-        .compile_distinct_observed_with_target_counts(
-            hm.iter().map(|(&barcode, &count)| (barcode, count)),
+
+    let (permitted_map, full_permit_list, compact_entries, stats, lbf_stats) = if let Some(lbf) =
+        lbf_result
+    {
+        // Fold LBF-merged child counts into their path-compressed root
+        // parents before running whitelist-free cell selection so merged
+        // sequencing-error children cannot steal cell slots or inflate
+        // the cell count, while independent real edit-1 cells remain
+        // distinct.
+        let mut merged_counts: HashMap<u64, u64, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64));
+        for (&bc, &cnt) in &hm {
+            let target = lbf.remap.get(&bc).copied().unwrap_or(bc);
+            *merged_counts.entry(target).or_insert(0) += cnt;
+        }
+        if matches!(filter_meth, CellFilterMethod::KneeFinding)
+            && (1..MIN_KNEE_BARCODES).contains(&merged_counts.len())
+        {
+            bail!(
+                "knee finding needs at least {} distinct cell barcodes, but only {} were observed; check the mapping rate and the chemistry, or select cells with --force-cells, --expect-cells or --unfiltered-pl instead",
+                MIN_KNEE_BARCODES,
+                merged_counts.len()
+            );
+        }
+        let mut valid_barcodes =
+            select_retained_barcodes(&merged_counts, filter_meth, 0, barcode_len, log);
+        valid_barcodes.sort_unstable();
+        valid_barcodes.dedup();
+        info!(
+            log,
+            "filtering selected {} retained barcode targets after LBF deconvolution",
+            valid_barcodes.len()
         );
-    let permitted_map: HashMap<u64, u64, ahash::RandomState> = target_counts.into_iter().collect();
-    let full_permit_list: HashMap<u64, u64> = correction_index
-        .compile_full_neighborhood()
-        .entries()
-        .iter()
-        .copied()
-        .filter(|(_, target)| permitted_map.contains_key(target))
-        .collect();
-    let stats = correction_table.stats();
+
+        let retained_set: AHashSet<u64> = valid_barcodes.iter().copied().collect();
+        let mut permitted_map: HashMap<u64, u64, ahash::RandomState> =
+            HashMap::with_capacity_and_hasher(
+                valid_barcodes.len(),
+                ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64),
+            );
+        let mut full_permit_list: HashMap<u64, u64> =
+            HashMap::with_capacity(valid_barcodes.len() + lbf.remap.len());
+        let mut compact_entries: Vec<BarcodeCorrection> =
+            Vec::with_capacity(valid_barcodes.len() + lbf.remap.len());
+        let mut stats = CorrectionStats::default();
+
+        for &bc in &valid_barcodes {
+            let cnt = hm.get(&bc).copied().unwrap_or(0);
+            permitted_map.insert(bc, cnt);
+            full_permit_list.insert(bc, bc);
+            compact_entries.push(BarcodeCorrection {
+                observed: bc,
+                corrected: bc,
+            });
+            stats.exact_distinct += 1;
+            stats.exact_reads += cnt;
+        }
+
+        let mut sorted_remap: Vec<(u64, u64)> = lbf.remap.into_iter().collect();
+        sorted_remap.sort_unstable_by_key(|&(obs, _)| obs);
+        for (obs, root) in sorted_remap {
+            if retained_set.contains(&root) && obs != root {
+                let cnt = hm.get(&obs).copied().unwrap_or(0);
+                *permitted_map.entry(root).or_insert(0) += cnt;
+                full_permit_list.insert(obs, root);
+                compact_entries.push(BarcodeCorrection {
+                    observed: obs,
+                    corrected: root,
+                });
+                stats.corrected_distinct += 1;
+                stats.corrected_reads += cnt;
+            }
+        }
+
+        for (&bc, &cnt) in &hm {
+            if !full_permit_list.contains_key(&bc) {
+                stats.not_found_distinct += 1;
+                stats.not_found_reads += cnt;
+            }
+        }
+        compact_entries.sort_unstable_by_key(|e| e.observed);
+        (
+            permitted_map,
+            full_permit_list,
+            compact_entries,
+            stats,
+            Some(lbf.stats),
+        )
+    } else {
+        if matches!(filter_meth, CellFilterMethod::KneeFinding)
+            && (1..MIN_KNEE_BARCODES).contains(&hm.len())
+        {
+            bail!(
+                "knee finding needs at least {} distinct cell barcodes, but only {} were observed; check the mapping rate and the chemistry, or select cells with --force-cells, --expect-cells or --unfiltered-pl instead",
+                MIN_KNEE_BARCODES,
+                hm.len()
+            );
+        }
+        let mut valid_barcodes = select_retained_barcodes(&hm, filter_meth, 0, barcode_len, log);
+        valid_barcodes.sort_unstable();
+        valid_barcodes.dedup();
+        info!(
+            log,
+            "filtering selected {} retained barcode targets",
+            valid_barcodes.len()
+        );
+
+        let correction_index = CorrectionIndex::new(
+            spec,
+            valid_barcodes.iter().map(|&barcode| RetainedSource {
+                source: barcode,
+                target: barcode,
+                exact_count: hm.get(&barcode).copied().unwrap_or(0),
+            }),
+        )?;
+        let (correction_table, target_counts) = correction_index
+            .compile_distinct_observed_with_target_counts(
+                hm.iter().map(|(&barcode, &count)| (barcode, count)),
+            );
+        let permitted_map: HashMap<u64, u64, ahash::RandomState> =
+            target_counts.into_iter().collect();
+        let full_permit_list: HashMap<u64, u64> = correction_index
+            .compile_full_neighborhood()
+            .entries()
+            .iter()
+            .copied()
+            .filter(|(_, target)| permitted_map.contains_key(target))
+            .collect();
+        let stats = correction_table.stats();
+        let compact_entries = correction_table
+            .entries()
+            .iter()
+            .copied()
+            .filter(|(_, target)| permitted_map.contains_key(target))
+            .map(|(observed, corrected)| BarcodeCorrection {
+                observed,
+                corrected,
+            })
+            .collect();
+        (
+            permitted_map,
+            full_permit_list,
+            compact_entries,
+            stats,
+            None,
+        )
+    };
 
     let parent = std::path::Path::new(output_dir);
     std::fs::create_dir_all(parent).with_context(|| {
@@ -638,16 +751,6 @@ fn process_filtered(
     bincode::serialize_into(&mut s_writer, &full_permit_list)
         .context("couldn't serialize permit list.")?;
 
-    let compact_entries = correction_table
-        .entries()
-        .iter()
-        .copied()
-        .filter(|(_, target)| permitted_map.contains_key(target))
-        .map(|(observed, corrected)| BarcodeCorrection {
-            observed,
-            corrected,
-        })
-        .collect();
     let mut correction_plan = CorrectionPlan {
         sample_barcode_len: None,
         cell_barcode_len: barcode_len as u8,
@@ -672,6 +775,7 @@ fn process_filtered(
     "resolved_cell_bc_neighborhood": spec.neighborhood.to_string(),
     "resolved_cell_bc_confidence": gpl_opts.cell_bc_confidence.to_string(),
     "correction_stats": stats,
+    "lbf_deconvolution": lbf_stats,
     });
 
     let m_path = parent.join("generate_permit_list.json");
@@ -698,6 +802,22 @@ fn process_filtered(
 /// a map from each correctable barcode to the
 /// permitted barcode to which it maps.
 pub fn generate_permit_list(gpl_opts: GenPermitListOpts) -> anyhow::Result<u64> {
+    if gpl_opts.cell_bc_correction == CellBarcodeCorrectionStrategy::MoleculeLbf {
+        if gpl_opts.sample_bc_list.is_some() {
+            bail!(
+                "--cell-bc-correction molecule-lbf is currently only supported for single-barcode (non-multiplexed) RAD files"
+            );
+        }
+        if matches!(
+            gpl_opts.fmeth,
+            CellFilterMethod::UnfilteredExternalList(..) | CellFilterMethod::ExplicitList(..)
+        ) {
+            bail!(
+                "--cell-bc-correction molecule-lbf is a whitelist-free deconvolution policy; use it with --knee-distance, --expect-cells, or --force-cells (not -u/--unfiltered-pl or -x/--valid-bc)"
+            );
+        }
+    }
+
     let rad_dir = gpl_opts.input_dir.clone();
     let log = gpl_opts.log;
 
@@ -765,6 +885,11 @@ pub fn generate_permit_list(gpl_opts: GenPermitListOpts) -> anyhow::Result<u64> 
             )
         }
         KnownRecordType::RnaShortMultiBC(cell_bc_len, num_bc) => {
+            if gpl_opts.cell_bc_correction == CellBarcodeCorrectionStrategy::MoleculeLbf {
+                bail!(
+                    "--cell-bc-correction molecule-lbf is currently only supported for single-barcode RAD files"
+                );
+            }
             info!(
                 log,
                 "record type is multi-barcode single-cell RNA-seq ({} barcode levels, cell BC len = {})",
@@ -2042,7 +2167,7 @@ pub fn do_generate_permit_list<B, R>(
 where
     B: ConvertiblePrimitiveInteger,
     u64: From<B>,
-    R: MappedRecord + CollatableMappedRecord<B> + KnownSize,
+    R: MappedRecord + CollatableMappedRecord<B> + UmiTaggedRecord + KnownSize,
     <R as MappedRecord>::ParsingContext: RecordContext + Clone + Send,
 {
     let UnfilteredBarcodeHist {
@@ -2312,7 +2437,7 @@ fn process_filtered_workflow<R, B>(
 where
     B: ConvertiblePrimitiveInteger,
     u64: From<B>,
-    R: MappedRecord + CollatableMappedRecord<B> + KnownSize,
+    R: MappedRecord + CollatableMappedRecord<B> + UmiTaggedRecord + KnownSize,
     <R as MappedRecord>::ParsingContext: RecordContext + Clone + Send,
 {
     let nworkers = gpl_opts.threads;
@@ -2342,10 +2467,40 @@ where
         max_ambiguity_read.to_formatted_string(&Locale::en)
     );
 
-    let hm = Arc::into_inner(hm).ok_or_else(|| anyhow!("Failed to extract hash map"))?;
+    let hm_dash = Arc::into_inner(hm).ok_or_else(|| anyhow!("Failed to extract hash map"))?;
+    let hm: HashMap<u64, u64, ahash::RandomState> = hm_dash.into_iter().collect();
+
+    let lbf_result = if gpl_opts.cell_bc_correction == CellBarcodeCorrectionStrategy::MoleculeLbf {
+        let barcode_len: u16 = crate::utils::resolve_declared_len(
+            MultiBarcodeRecordContext::cell_bc_len_from_roles(&rad_reader.prelude.read_tags),
+            &rad_reader.file_tag_map,
+            &["cblen"],
+            "cell barcode",
+            gpl_opts.log,
+        )?;
+        let umi_len = resolve_umi_len(&rad_reader.prelude, &rad_reader.file_tag_map);
+        let lbf_config = LbfDeconvConfig {
+            barcode_len: barcode_len as u8,
+            umi_len,
+            neighborhood: gpl_opts.resolved_cell_neighborhood(false),
+            min_parent_reads: DEFAULT_MIN_PARENT_READS,
+        };
+        let rad_path = gpl_opts.input_dir.join("map.rad");
+        Some(run_lbf_deconvolution_from_rad::<B, R>(
+            &rad_path,
+            expected_ori,
+            &hm,
+            lbf_config,
+            nworkers,
+            gpl_opts.log,
+        )?)
+    } else {
+        None
+    };
 
     process_filtered(
         hm,
+        lbf_result,
         &rad_reader.file_tag_map,
         &rad_reader.prelude.read_tags,
         &gpl_opts.fmeth,

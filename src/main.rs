@@ -232,8 +232,8 @@ fn main() -> anyhow::Result<()> {
                 .hide(true)
         )
         .arg(
-            arg!(--"cell-bc-correction" <STRATEGY> "cell-barcode collision policy: `unique` accepts one canonical target; `frequency` uses frozen exact counts and a confidence threshold")
-                .value_parser(["unique", "frequency"])
+            arg!(--"cell-bc-correction" <STRATEGY> "cell-barcode collision policy: `unique` accepts one canonical target; `frequency` uses frozen exact counts and a confidence threshold; `molecule-lbf` runs whitelist-free shared-(target, UMI) Log-Bayes-Factor deconvolution")
+                .value_parser(["unique", "frequency", "molecule-lbf"])
                 .default_value("unique")
         )
         .arg(
@@ -576,6 +576,7 @@ fn main() -> anyhow::Result<()> {
             .map(|s| s.as_str())
         {
             Some("frequency") => prog_opts::CellBarcodeCorrectionStrategy::Frequency,
+            Some("molecule-lbf") => prog_opts::CellBarcodeCorrectionStrategy::MoleculeLbf,
             _ => prog_opts::CellBarcodeCorrectionStrategy::Unique,
         };
 
