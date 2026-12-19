@@ -332,6 +332,10 @@ fn main() -> anyhow::Result<()> {
     .arg(arg!(--"umi-edit-dist" <EDIST> "the Hamming distance within which potentially colliding UMIs will be considered for correction; for cr-like/cr-like-em, 1 enables Cell Ranger-style Hamming-1 UMI collapsing (not supported in USA mode)")
         .value_parser(value_parser!(u32))
         .hide(true))
+    .arg(arg!(--"umi-saturation-correction" <MODE> "short-UMI anisotropic cavity saturation inversion: off (default), auto (engage on <=8 bp UMIs or detected collision pressure), or on")
+        .ignore_case(true)
+        .value_parser(value_parser!(alevin_fry::umi_saturation::UmiSaturationMode))
+        .default_value("off"))
     .arg(arg!(--"large-graph-thresh" <NVERT> "the order (number of nodes) of a PUG above which the alternative resolution strategy will be applied")
         .value_parser(value_parser!(usize))
         .hide(true))
@@ -731,6 +735,9 @@ fn main() -> anyhow::Result<()> {
         let output_dir: &PathBuf = t.get_one("output-dir").unwrap();
         let tg_map: &PathBuf = t.get_one("tg-map").unwrap();
         let resolution = *t.get_one::<ResolutionStrategy>("resolution").unwrap();
+        let umi_saturation_mode = *t
+            .get_one::<alevin_fry::umi_saturation::UmiSaturationMode>("umi-saturation-correction")
+            .unwrap();
         let small_thresh = *t.get_one("small-thresh").unwrap();
         let filter_list: Option<&PathBuf> = t.get_one("quant-subset");
         // Both defaults depend on the strategy, so they are taken from the parsed
@@ -872,6 +879,7 @@ fn main() -> anyhow::Result<()> {
             .filter_list(filter_list)
             .pug_exact_umi(pug_exact_umi)
             .crlike_umi_edit(crlike_umi_edit)
+            .umi_saturation_mode(umi_saturation_mode)
             .cmdline(&cmdline)
             .version(VERSION)
             .log(&log)
