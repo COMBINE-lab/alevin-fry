@@ -55,8 +55,8 @@ use crate::molecules::{
 };
 use crate::prog_opts::QuantOpts;
 use crate::umi_saturation::{
-    AUTO_SHORT_UMI_LEN, CavityInverter, UmiCollapseModel, UmiSaturationMode, UmiSaturationSummary,
-    calibrate_from_rad_file,
+    AUTO_PRESSURE_THRESH, AUTO_SHORT_UMI_LEN, CavityInverter, UmiCollapseModel, UmiSaturationMode,
+    UmiSaturationSummary, calibrate_from_rad_file,
 };
 
 /// Shared closure that extracts a sample index from a record.
@@ -625,6 +625,10 @@ struct WorkerSharedState<R: MappedRecord> {
     umi_inverter: Option<Arc<CavityInverter>>,
     /// Total count of cell-gene entries clamped at the saturation ceiling.
     oversaturated_entries: Arc<AtomicU64>,
+    /// Total count of cell-gene entries adjusted by > 0.01%.
+    adjusted_entries: Arc<AtomicU64>,
+    /// Maximum per-entry scale factor observed across workers (`f64::to_bits`).
+    max_scale_bits: Arc<AtomicU64>,
 }
 
 /// Default threshold (in number of records) below which a cell uses the fast
@@ -911,9 +915,9 @@ where
     let mut probe_batch = MatrixBatch::default();
     let mut same_gene_reads = 0u64;
     let mut same_gene_scratch = Vec::<(u32, u32)>::new();
-    let mut sat_usa_scratch: HashMap<usize, f64, ahash::RandomState> =
-        HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64));
     let mut local_oversaturated = 0u64;
+    let mut local_adjusted = 0u64;
+    let mut local_max_scale = 1.0f64;
 
     // the variable we will use to bind the *cell-specific* gene-level
     // equivalence class table.
@@ -1497,15 +1501,15 @@ where
                 } else {
                     None
                 };
-                let (new_sum, new_max, n_over) = inverter.apply_to_cell_counts(
-                    &expressed_ind,
-                    &mut expressed_vec,
-                    usa_gene_count,
-                    &mut sat_usa_scratch,
-                );
+                let (new_sum, new_max, n_over, n_adj, cell_max_scale) = inverter
+                    .apply_to_cell_counts(&expressed_ind, &mut expressed_vec, usa_gene_count);
                 sum_umi = new_sum;
                 max_umi = new_max;
                 local_oversaturated += n_over;
+                local_adjusted += n_adj;
+                if cell_max_scale > local_max_scale {
+                    local_max_scale = cell_max_scale;
+                }
             }
 
             let num_mapped = nrec;
@@ -1708,6 +1712,25 @@ where
         shared
             .oversaturated_entries
             .fetch_add(local_oversaturated, Ordering::Relaxed);
+    }
+    if local_adjusted > 0 {
+        shared
+            .adjusted_entries
+            .fetch_add(local_adjusted, Ordering::Relaxed);
+    }
+    if local_max_scale > 1.0 {
+        let mut cur = shared.max_scale_bits.load(Ordering::Relaxed);
+        while local_max_scale > f64::from_bits(cur) {
+            match shared.max_scale_bits.compare_exchange_weak(
+                cur,
+                local_max_scale.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
     match output_error {
         Some(error) => Err(error),
@@ -2384,6 +2407,8 @@ where
         }
     };
     let oversaturated_entries = Arc::new(AtomicU64::new(0));
+    let adjusted_entries = Arc::new(AtomicU64::new(0));
+    let max_scale_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
     let (umi_inverter, mut umi_sat_summary): (
         Option<Arc<CavityInverter>>,
         Option<UmiSaturationSummary>,
@@ -2447,7 +2472,9 @@ where
                 };
                 let should_activate = match umi_saturation_mode {
                     UmiSaturationMode::On => true,
-                    UmiSaturationMode::Auto => sat_umi_len <= AUTO_SHORT_UMI_LEN || pressure > 1e-3,
+                    UmiSaturationMode::Auto => {
+                        sat_umi_len <= AUTO_SHORT_UMI_LEN || pressure > AUTO_PRESSURE_THRESH
+                    }
                     UmiSaturationMode::Off => false,
                 };
                 if should_activate {
@@ -2476,6 +2503,8 @@ where
                             k_nb: Some(inv.k_nb),
                             u_peak: Some(inv.u_peak),
                             n_peak: Some(inv.n_peak),
+                            n_entries_adjusted: 0,
+                            max_scale_factor: 1.0,
                             n_oversaturated_entries: 0,
                         };
                         (Some(Arc::new(inv)), Some(summary))
@@ -2499,6 +2528,8 @@ where
                                 k_nb: Some(k_nb),
                                 u_peak: None,
                                 n_peak: None,
+                                n_entries_adjusted: 0,
+                                max_scale_factor: 1.0,
                                 n_oversaturated_entries: 0,
                             }),
                         )
@@ -2525,6 +2556,8 @@ where
                             k_nb: Some(k_nb),
                             u_peak: None,
                             n_peak: None,
+                            n_entries_adjusted: 0,
+                            max_scale_factor: 1.0,
                             n_oversaturated_entries: 0,
                         }),
                     )
@@ -2809,6 +2842,8 @@ where
             molecule_out: molecule_out.clone(),
             umi_inverter: umi_inverter.clone(),
             oversaturated_entries: oversaturated_entries.clone(),
+            adjusted_entries: adjusted_entries.clone(),
+            max_scale_bits: max_scale_bits.clone(),
         };
 
         // now, make the worker thread
@@ -3096,6 +3131,8 @@ where
 
     if let Some(ref mut summary) = umi_sat_summary {
         summary.n_oversaturated_entries = oversaturated_entries.load(Ordering::Relaxed);
+        summary.n_entries_adjusted = adjusted_entries.load(Ordering::Relaxed);
+        summary.max_scale_factor = f64::from_bits(max_scale_bits.load(Ordering::Relaxed));
     }
 
     let meta_info = json!({

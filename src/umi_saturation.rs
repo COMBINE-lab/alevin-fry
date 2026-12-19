@@ -37,7 +37,6 @@ use libradicl::record::{
     UmiTaggedRecord,
 };
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -56,6 +55,10 @@ pub const CALIB_TARGET_MOLECULES: u64 = 50_000;
 /// Maximum UMI length at which `Auto` mode automatically engages correction even
 /// if the sampled cells do not contain ultra-high-count genes.
 pub const AUTO_SHORT_UMI_LEN: usize = 8;
+/// Collision-pressure threshold (`max_gene_u * factor / m_eff`) above which
+/// `Auto` mode engages on longer UMIs (`ulen > 8`), corresponding to >= 1%
+/// expected saturation bias on the highest-expressed gene.
+pub const AUTO_PRESSURE_THRESH: f64 = 1e-2;
 
 /// User-facing mode for UMI saturation correction during `alevin-fry quant`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -244,6 +247,8 @@ pub struct UmiSaturationSummary {
     pub k_nb: Option<f64>,
     pub u_peak: Option<f64>,
     pub n_peak: Option<f64>,
+    pub n_entries_adjusted: u64,
+    pub max_scale_factor: f64,
     pub n_oversaturated_entries: u64,
 }
 
@@ -474,14 +479,17 @@ impl CavityInverter {
         }
 
         let inv_th = 1.0 / (tot_h as f64);
-        let mut pc = vec![0.0f64; k_max + 1];
-        for c in 1..=k_max {
-            pc[c] = (pcr_hist[c] as f64) * inv_th;
+        // Compact nonzero (j, j * P_C(j)) pairs for fast inner Panjer convolution.
+        let mut nonzero_pc: Vec<(usize, f64)> = Vec::with_capacity(k_max);
+        for (c, &cnt) in pcr_hist.iter().enumerate().take(k_max + 1).skip(1) {
+            if cnt > 0 {
+                nonzero_pc.push((c, (c as f64) * (cnt as f64) * inv_th));
+            }
         }
 
         // Exact heterogeneous word-probability bins (collapses to 1 bin for
-        // uniform bases, <= 12 bins for strongly GC/AT-biased short UMIs).
-        let word_bins = word_prob_distribution(pos_probs, 12);
+        // uniform bases, <= 8 bins for biased UMIs).
+        let word_bins = word_prob_distribution(pos_probs, 8);
         let c_max = (k_max * 8).clamp(64, 512);
         let deg_geom = (3.0 * (umi_len as f64)).max(1.0);
         let deg_m1 = (deg_geom - 1.0).max(0.0);
@@ -493,23 +501,29 @@ impl CavityInverter {
         let mut p_lt = vec![0.0f64; c_max + 2];
         let mut p_pref = vec![0.0f64; c_max + 1];
 
-        let panjer_pmf = |lam: f64, out: &mut [f64]| -> f64 {
+        // Panjer recursion with early stopping once remaining tail mass < 1e-12.
+        // Returns `(c_eff, tail_above)` where `out[c_eff+1..=c_max]` are 0.
+        let panjer_pmf = |lam: f64, out: &mut [f64]| -> (usize, f64) {
             out[0] = (-lam.min(100.0)).exp();
             let mut csum = out[0];
+            let mut c_eff = 0usize;
             for c in 1..=c_max {
                 let mut acc = 0.0f64;
-                let jlim = c.min(k_max);
-                for j in 1..=jlim {
-                    let pj = pc[j];
-                    if pj > 0.0 {
-                        acc += (j as f64) * pj * out[c - j];
+                for &(j, j_pj) in &nonzero_pc {
+                    if j > c {
+                        break;
                     }
+                    acc += j_pj * out[c - j];
                 }
                 let v = (lam / (c as f64)) * acc;
                 out[c] = v;
                 csum += v;
+                c_eff = c;
+                if csum >= 1.0 - 1e-12 && c >= k_max {
+                    break;
+                }
             }
-            (1.0 - csum).max(0.0)
+            (c_eff, (1.0 - csum).max(0.0))
         };
 
         let mut eval_eu = |n_mols: f64| -> f64 {
@@ -523,26 +537,31 @@ impl CavityInverter {
                     continue;
                 }
                 let lam_nb = n_mols * bin.p_nb_avg;
-                let tail_self = panjer_pmf(lam_self, &mut p_self);
+                let (cs_eff, tail_self) = panjer_pmf(lam_self, &mut p_self);
                 let same_rate = (lam_nb - lam_self).abs() <= 1e-12 * lam_self.max(1e-18);
-                let tail_nb = if same_rate {
-                    p_nb.copy_from_slice(&p_self);
-                    tail_self
+                let (cn_eff, tail_nb) = if same_rate {
+                    p_nb[..=cs_eff].copy_from_slice(&p_self[..=cs_eff]);
+                    (cs_eff, tail_self)
                 } else {
                     panjer_pmf(lam_nb, &mut p_nb)
                 };
+                let c_top = cs_eff.max(cn_eff);
+                if cs_eff < c_top {
+                    p_self[cs_eff + 1..=c_top].fill(0.0);
+                }
+                if cn_eff < c_top {
+                    p_nb[cn_eff + 1..=c_top].fill(0.0);
+                }
 
                 let bin_surv_prob = match model {
                     UmiCollapseModel::Directional2x => {
-                        // Compute surviving-neighbor tail at `lam_nb`, then
-                        // evaluate this bin's own survival against `p_self`.
-                        s_surv[c_max + 1] = tail_nb;
-                        for c in (1..=c_max).rev() {
+                        s_surv[c_top + 1] = tail_nb;
+                        for c in (1..=c_top).rev() {
                             let r = (2 * c - 1).max(2);
-                            let tail = if r <= c_max {
+                            let tail = if r <= c_top {
                                 s_surv[r]
                             } else {
-                                s_surv[c_max + 1]
+                                s_surv[c_top + 1]
                             };
                             let q_hit = tail.clamp(0.0, 1.0);
                             let surv = (1.0 - q_hit).powf(deg_geom);
@@ -552,15 +571,15 @@ impl CavityInverter {
                             s_surv[1]
                         } else {
                             let mut tot = tail_self;
-                            for (c, &ps) in p_self.iter().enumerate().take(c_max + 1).skip(1) {
+                            for (c, &ps) in p_self.iter().enumerate().take(cs_eff + 1).skip(1) {
                                 if ps <= 1e-18 {
                                     continue;
                                 }
                                 let r = (2 * c - 1).max(2);
-                                let tail = if r <= c_max {
+                                let tail = if r <= c_top {
                                     s_surv[r]
                                 } else {
-                                    s_surv[c_max + 1]
+                                    s_surv[c_top + 1]
                                 };
                                 let q_hit = tail.clamp(0.0, 1.0);
                                 tot += ps * (1.0 - q_hit).powf(deg_geom);
@@ -569,19 +588,18 @@ impl CavityInverter {
                         }
                     }
                     UmiCollapseModel::CellRangerEdit1 => {
-                        p_gt[c_max + 1] = tail_nb;
-                        for c in (1..=c_max).rev() {
+                        p_gt[c_top + 1] = tail_nb;
+                        for c in (1..=c_top).rev() {
                             p_gt[c] = p_gt[c + 1] + p_nb[c];
                         }
                         p_lt[0] = 0.0;
                         p_lt[1] = 0.0;
-                        for c in 2..=c_max {
+                        for c in 2..=c_top {
                             p_lt[c] = p_lt[c - 1] + p_nb[c - 1];
                         }
 
                         let mut total_surv = tail_self;
-                        for c in 1..=c_max {
-                            let ps = p_self[c];
+                        for (c, &ps) in p_self.iter().enumerate().take(cs_eff + 1).skip(1) {
                             if ps <= 1e-18 {
                                 continue;
                             }
@@ -594,9 +612,10 @@ impl CavityInverter {
                                 let w = GL4_WEIGHTS[q];
                                 let p_higher = (above + (1.0 - t) * p_nb_c).clamp(0.0, 1.0);
                                 let q_miss = (1.0 - p_higher).max(0.0);
-                                let r_max = q_miss.powf(deg_geom);
+                                let q_miss_m1 = q_miss.powf(deg_m1);
+                                let r_max = q_miss_m1 * q_miss;
                                 let p_lower = (below + t * p_nb_c).clamp(0.0, 1.0);
-                                let p_in = (p_lower * q_miss.powf(deg_m1)).clamp(0.0, 1.0);
+                                let p_in = (p_lower * q_miss_m1).clamp(0.0, 1.0);
                                 let s_ct =
                                     r_max + (1.0 - r_max) * (1.0 - (1.0 - p_in).powf(deg_m1));
                                 surv_c += w * s_ct;
@@ -606,18 +625,17 @@ impl CavityInverter {
                         total_surv
                     }
                     UmiCollapseModel::ParsimonyEdit1 => {
-                        p_gt[c_max + 1] = tail_nb;
-                        for c in (1..=c_max).rev() {
+                        p_gt[c_top + 1] = tail_nb;
+                        for c in (1..=c_top).rev() {
                             p_gt[c] = p_gt[c + 1] + p_nb[c];
                         }
                         p_pref[0] = 0.0;
-                        for c in 1..=c_max {
+                        for c in 1..=c_top {
                             p_pref[c] = p_pref[c - 1] + p_nb[c];
                         }
 
                         let mut total_surv = tail_self;
-                        for c in 1..=c_max {
-                            let ps = p_self[c];
+                        for (c, &ps) in p_self.iter().enumerate().take(cs_eff + 1).skip(1) {
                             if ps <= 1e-18 {
                                 continue;
                             }
@@ -638,13 +656,13 @@ impl CavityInverter {
                                     (bidir_strict_below + t * p_nb_c).clamp(0.0, 1.0);
                                 let mut q_ext = p_above;
                                 if p_bidir_below > 1e-15 {
-                                    for _ in 0..12 {
+                                    for _ in 0..10 {
                                         let q_hit = q_ext.clamp(0.0, 1.0);
                                         let next_q = p_above
                                             + p_bidir_below * (1.0 - (1.0 - q_hit).powf(deg_m1));
                                         let diff = (next_q - q_ext).abs();
                                         q_ext = next_q;
-                                        if diff < 1e-11 {
+                                        if diff < 1e-10 {
                                             break;
                                         }
                                     }
@@ -663,8 +681,7 @@ impl CavityInverter {
             expected_u
         };
 
-        // Golden-section search for the unimodal peak log(lam_peak) in [-10, 2.5],
-        // parameterized by lam = n_mols / m_eff.
+        // Golden-section search for the unimodal peak log(lam_peak) in [-10, 2.5].
         let mut lo = -10.0f64;
         let mut hi = 2.5f64;
         const PHI: f64 = 0.6180339887498949;
@@ -672,7 +689,7 @@ impl CavityInverter {
         let mut x2 = lo + PHI * (hi - lo);
         let mut f1 = eval_eu(x1.exp() * m_eff);
         let mut f2 = eval_eu(x2.exp() * m_eff);
-        for _ in 0..40 {
+        for _ in 0..28 {
             if f1 < f2 {
                 lo = x1;
                 x1 = x2;
@@ -694,7 +711,7 @@ impl CavityInverter {
             return None;
         }
 
-        const N_PTS: usize = 256;
+        const N_PTS: usize = 128;
         let mut u_tab = Vec::with_capacity(N_PTS + 2);
         let mut n_tab = Vec::with_capacity(N_PTS + 2);
         u_tab.push(0.0);
@@ -766,60 +783,124 @@ impl CavityInverter {
     ///
     /// - In non-USA mode (`usa_gene_count = None`), each feature entry is inverted
     ///   directly.
-    /// - In USA mode (`usa_gene_count = Some(G)`), `expressed_ind` is sorted with
-    ///   spliced entries in `[0, G)`, unspliced in `[G, 2G)`, and ambiguous in
-    ///   `[2G, 3G)`. Because UMI collisions occur across all molecules of a gene
-    ///   regardless of splicing status, we invert the gene total `S + U + A` and
-    ///   scale the gene's `(S, U, A)` components proportionally.
+    /// - In USA mode (`usa_gene_count = Some(G)`), `expressed_ind` is strictly
+    ///   sorted with spliced entries in `[0, G)`, unspliced in `[G, 2G)`, and
+    ///   ambiguous in `[2G, 3G)`. We perform a zero-allocation, zero-hashing
+    ///   3-way sorted sweep over the 3 contiguous slices to invert each gene's
+    ///   total `S + U + A` and scale `(S, U, A)` proportionally.
     ///
-    /// Returns updated `(sum_umi, max_umi, n_oversaturated)`.
+    /// Returns updated `(sum_umi, max_umi, n_oversaturated, n_adjusted, max_scale)`.
     pub fn apply_to_cell_counts(
         &self,
         expressed_ind: &[usize],
         expressed_vec: &mut [f32],
         usa_gene_count: Option<usize>,
-        gene_totals: &mut HashMap<usize, f64, ahash::RandomState>,
-    ) -> (f32, f32, u64) {
+    ) -> (f32, f32, u64, u64, f64) {
         let mut n_over = 0u64;
+        let mut n_adj = 0u64;
+        let mut max_scale = 1.0f64;
+        let mut sum_umi = 0.0f32;
+        let mut max_umi = 0.0f32;
+
         if let Some(g_stride) = usa_gene_count {
-            gene_totals.clear();
-            for (&idx, &val) in expressed_ind.iter().zip(expressed_vec.iter()) {
-                let g = idx % g_stride;
-                *gene_totals.entry(g).or_insert(0.0) += val as f64;
-            }
-            // Replace each gene total with its scale factor `u_corr / u_tot`.
-            for tot in gene_totals.values_mut() {
-                let u_tot = *tot;
+            let u_start = expressed_ind.partition_point(|&i| i < g_stride);
+            let a_start = u_start + expressed_ind[u_start..].partition_point(|&i| i < 2 * g_stride);
+            let n = expressed_ind.len();
+            let (mut ps, mut pu, mut pa) = (0usize, u_start, a_start);
+
+            while ps < u_start || pu < a_start || pa < n {
+                let gs = if ps < u_start {
+                    expressed_ind[ps]
+                } else {
+                    usize::MAX
+                };
+                let gu = if pu < a_start {
+                    expressed_ind[pu] - g_stride
+                } else {
+                    usize::MAX
+                };
+                let ga = if pa < n {
+                    expressed_ind[pa] - 2 * g_stride
+                } else {
+                    usize::MAX
+                };
+                let g = gs.min(gu).min(ga);
+
+                let mut u_tot = 0.0f64;
+                if gs == g {
+                    u_tot += expressed_vec[ps] as f64;
+                }
+                if gu == g {
+                    u_tot += expressed_vec[pu] as f64;
+                }
+                if ga == g {
+                    u_tot += expressed_vec[pa] as f64;
+                }
+
                 let (u_corr, ov) = self.invert(u_tot);
                 if ov {
                     n_over += 1;
                 }
-                *tot = if u_tot > 1e-12 { u_corr / u_tot } else { 1.0 };
-            }
-            let mut sum_umi = 0.0f32;
-            let mut max_umi = 0.0f32;
-            for (&idx, val) in expressed_ind.iter().zip(expressed_vec.iter_mut()) {
-                let g = idx % g_stride;
-                let scale = gene_totals[&g];
-                if (scale - 1.0).abs() > 1e-7 {
-                    *val = ((*val as f64) * scale) as f32;
+                let scale = if u_tot > 1e-12 { u_corr / u_tot } else { 1.0 };
+                let do_scale = (u_corr - u_tot).abs() >= 1e-3 * u_tot.max(1.0);
+                if do_scale {
+                    n_adj += 1;
+                    if scale > max_scale {
+                        max_scale = scale;
+                    }
                 }
-                sum_umi += *val;
-                if *val > max_umi {
-                    max_umi = *val;
+
+                if gs == g {
+                    if do_scale {
+                        expressed_vec[ps] = ((expressed_vec[ps] as f64) * scale) as f32;
+                    }
+                    let v = expressed_vec[ps];
+                    sum_umi += v;
+                    if v > max_umi {
+                        max_umi = v;
+                    }
+                    ps += 1;
+                }
+                if gu == g {
+                    if do_scale {
+                        expressed_vec[pu] = ((expressed_vec[pu] as f64) * scale) as f32;
+                    }
+                    let v = expressed_vec[pu];
+                    sum_umi += v;
+                    if v > max_umi {
+                        max_umi = v;
+                    }
+                    pu += 1;
+                }
+                if ga == g {
+                    if do_scale {
+                        expressed_vec[pa] = ((expressed_vec[pa] as f64) * scale) as f32;
+                    }
+                    let v = expressed_vec[pa];
+                    sum_umi += v;
+                    if v > max_umi {
+                        max_umi = v;
+                    }
+                    pa += 1;
                 }
             }
-            (sum_umi, max_umi, n_over)
+            (sum_umi, max_umi, n_over, n_adj, max_scale)
         } else {
-            let mut sum_umi = 0.0f32;
-            let mut max_umi = 0.0f32;
             for val in expressed_vec.iter_mut() {
                 let u = *val as f64;
                 let (u_corr, ov) = self.invert(u);
                 if ov {
                     n_over += 1;
                 }
-                if (u_corr - u).abs() > 1e-7 * u.max(1.0) {
+                let do_scale = (u_corr - u).abs() >= 1e-3 * u.max(1.0);
+                if do_scale {
+                    n_adj += 1;
+                    if u > 1e-12 {
+                        let scale = u_corr / u;
+                        if scale > max_scale {
+                            max_scale = scale;
+                        }
+                    }
                     *val = u_corr as f32;
                 }
                 sum_umi += *val;
@@ -827,7 +908,7 @@ impl CavityInverter {
                     max_umi = *val;
                 }
             }
-            (sum_umi, max_umi, n_over)
+            (sum_umi, max_umi, n_over, n_adj, max_scale)
         }
     }
 }
@@ -1006,6 +1087,7 @@ mod tests {
     use crate::utils::{BasicEqClassPayload, EqClassPayload};
     use libradicl::chunk::Chunk;
     use libradicl::record::AlevinFryReadRecord;
+    use std::collections::HashMap;
 
     /// Simple deterministic SplitMix64 PRNG for reproducible Monte Carlo tests.
     struct Rng(u64);
@@ -1328,10 +1410,11 @@ mod tests {
         // Gene 3 has S=600, U=300, A=100 -> total=1000.
         let ind = vec![3usize, 13, 23];
         let mut vals = vec![600.0f32, 300.0, 100.0];
-        let mut scratch = HashMap::with_hasher(ahash::RandomState::with_seeds(1, 2, 3, 4));
-        let (sum_u, max_u, ov) = inv.apply_to_cell_counts(&ind, &mut vals, Some(10), &mut scratch);
+        let (sum_u, max_u, ov, adj, max_sc) = inv.apply_to_cell_counts(&ind, &mut vals, Some(10));
         let (expected_tot, _) = inv.invert(1000.0);
         assert_eq!(ov, 0);
+        assert_eq!(adj, 1);
+        assert!(max_sc > 1.10);
         assert!(expected_tot > 1100.0);
         assert!((sum_u as f64 - expected_tot).abs() < 1e-2);
         assert!((max_u as f64 - expected_tot * 0.6).abs() < 1e-2);
