@@ -237,7 +237,17 @@ fn lbf_rescues_shared_molecule_children_and_protects_independent_edit1_cell() ->
         out_lbf_4.join("generate_permit_list.json"),
     )?)?;
     assert_eq!(gpl_json["lbf_deconvolution"]["merged_barcodes"], 3);
+    assert_eq!(
+        gpl_json["lbf_deconvolution"]["merged_with_shared_molecules"],
+        3
+    );
+    assert_eq!(gpl_json["lbf_deconvolution"]["merged_prior_only"], 0);
+    assert_eq!(gpl_json["lbf_deconvolution"]["ambiguous_resolved"], 2);
     assert_eq!(gpl_json["lbf_deconvolution"]["rejected_edit1_barcodes"], 1);
+    assert_eq!(
+        gpl_json["lbf_deconvolution"]["rejected_zero_overlap_multi_mol"],
+        1
+    );
 
     collate_with_memory_limit(
         &out_lbf_4,
