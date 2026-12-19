@@ -18,6 +18,7 @@ use crate::barcode_correction::{
 };
 use crate::cellfilter::CellFilterMethod;
 use crate::quant::{ResolutionStrategy, SplicedAmbiguityModel};
+use crate::umi_saturation::UmiSaturationMode;
 
 use std::path::PathBuf;
 
@@ -51,6 +52,9 @@ pub struct QuantOpts<'a, 'b, 'c, 'd, 'e, 'f, 'g> {
     /// cr-like only: collapse UMIs within Hamming distance 1 of a higher-count UMI (same cell, same gene)
     #[builder(default = 0)]
     pub crlike_umi_edit: u32,
+    /// Short-UMI anisotropic cavity saturation inversion mode (`off`, `auto`, `on`).
+    #[builder(default)]
+    pub umi_saturation_mode: UmiSaturationMode,
     pub sa_model: SplicedAmbiguityModel,
     pub small_thresh: usize,
     pub large_graph_thresh: usize,
