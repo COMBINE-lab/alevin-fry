@@ -416,11 +416,37 @@ fn main() -> anyhow::Result<()> {
         .required(true)
         .value_parser(pathbuf_file_exists_validator))
     .arg(arg!(-o --"output-dir" <OUTPUTDIR> "output directory where quantification results will be written").required(true).value_parser(value_parser!(PathBuf)))
-    .arg(arg!(-t --threads <THREADS> "number of threads to use for processing (minimum: 2; lower values use 2)").value_parser(value_parser!(u32)).default_value(max_num_threads))
+    .arg(arg!(-t --threads <THREADS> "number of threads to use for processing (minimum: 2; lower values use 2)").value_parser(value_parser!(u32)).default_value(max_num_threads.clone()))
     .arg(arg!(--usa "flag specifying that input equivalence classes were computed in USA mode"))
     .arg(arg!(--"quant-subset" <SFILE> "file containing list of barcodes to quantify, those not in this list will be ignored").value_parser(pathbuf_file_exists_validator))
     .arg(arg!(--"use-mtx" "flag for writing output matrix in matrix market format (default, kept for compatibility)"))
     .arg(arg!(--"use-eds" "[DEPRECATED] EDS output has been removed").hide(true));
+
+    let call_cells_app = Command::new("call-cells")
+        .about("Perform post-quantification ambient-aware cell calling (Zipf inflection + zero-RNG Poissonized Bhattacharyya soup pruning and EmptyDrops-style rescue)")
+        .version(version)
+        .author(crate_authors)
+        .arg(arg!(-i --"input-dir" <INPUTDIR> "input directory produced by `alevin-fry quant`")
+            .required(true)
+            .value_parser(pathbuf_directory_exists_validator))
+        .arg(arg!(-o --"output-dir" <OUTPUTDIR> "output directory where cell_calls.tsv, called_barcodes.txt, and call_cells.json will be written")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)))
+        .arg(arg!(-t --threads <THREADS> "number of threads for parallel Bhattacharyya null-grid evaluation")
+            .value_parser(value_parser!(u32))
+            .default_value(max_num_threads))
+        .arg(arg!(--fdr <FDR> "Benjamini-Hochberg FDR threshold for EmptyDrops-style sub-knee ambient-divergent rescue")
+            .value_parser(value_parser!(f64))
+            .default_value("0.01"))
+        .arg(arg!(--"min-rescue-umis" <MINUMIS> "minimum UMI total for sub-knee rescue candidates")
+            .value_parser(value_parser!(f64))
+            .default_value("20"))
+        .arg(arg!(--"min-rescue-h2" <MINH2> "minimum excess Hellinger divergence from ambient RNA required for sub-knee rescue")
+            .value_parser(value_parser!(f64))
+            .default_value("0.15"))
+        .arg(arg!(--"no-prune" "disable dual-reference Bhattacharyya ambient-soup plateau pruning"))
+        .arg(arg!(--"no-rescue" "disable sub-knee EmptyDrops-style ambient-divergent rescue"))
+        .arg(arg!(--"write-filtered-mtx" "also write a filtered alevin/quants_mat.{mtx,rows,cols} containing only called cells"));
 
     let atac_app = atac_sub_commands(num_hardware_threads);
 
@@ -434,6 +460,7 @@ fn main() -> anyhow::Result<()> {
         .subcommand(collate_app)
         .subcommand(quant_app)
         .subcommand(quant_probe_app)
+        .subcommand(call_cells_app)
         .subcommand(infer_app)
         .subcommand(convert_app)
         .subcommand(view_app)
@@ -940,6 +967,38 @@ fn main() -> anyhow::Result<()> {
             &log,
         )
         .context("could not perform inference from equivalence class counts")?;
+    }
+
+    if let Some(t) = opts.subcommand_matches("call-cells") {
+        let input_dir: &PathBuf = t.get_one("input-dir").unwrap();
+        let output_dir: &PathBuf = t.get_one("output-dir").unwrap();
+        let num_threads = (*t.get_one::<u32>("threads").unwrap()).max(1) as usize;
+        let rescue_fdr = *t.get_one::<f64>("fdr").unwrap();
+        let min_rescue_umis = *t.get_one::<f64>("min-rescue-umis").unwrap();
+        let min_rescue_h2 = *t.get_one::<f64>("min-rescue-h2").unwrap();
+        let enable_prune = !t.get_flag("no-prune");
+        let enable_rescue = !t.get_flag("no-rescue");
+        let write_filtered_mtx = t.get_flag("write-filtered-mtx");
+
+        let config = alevin_fry::call_cells::CallCellsConfig {
+            enable_prune,
+            enable_rescue,
+            rescue_fdr,
+            min_rescue_umis,
+            min_rescue_h2,
+            num_threads,
+        };
+        let cc_opts = alevin_fry::call_cells::CallCellsOpts {
+            input_dir,
+            output_dir,
+            config,
+            write_filtered_mtx,
+            cmdline: &cmdline,
+            version: VERSION,
+            log: &log,
+        };
+        alevin_fry::call_cells::run_call_cells(cc_opts)
+            .context("could not perform ambient-aware cell calling")?;
     }
     Ok(())
 }
