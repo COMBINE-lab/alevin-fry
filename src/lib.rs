@@ -21,6 +21,7 @@ pub mod em;
 pub mod eq_class;
 pub mod infer;
 pub mod knee_finding;
+pub mod lbf_deconv;
 mod matrix_market;
 pub mod molecules;
 pub mod multinomial;

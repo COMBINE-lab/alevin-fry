@@ -1,0 +1,753 @@
+/*
+ * Copyright (c) 2020-2026 COMBINE-lab.
+ *
+ * This file is part of alevin-fry
+ * (see https://www.github.com/COMBINE-lab/alevin-fry).
+ *
+ * License: 3-clause BSD, see https://opensource.org/licenses/BSD-3-Clause
+ */
+
+//! Whitelist-free shared-`(target, UMI)` Log-Bayes-Factor (LBF) barcode
+//! deconvolution.
+//!
+//! In whitelist-free modes (`--knee-distance`, `--expect-cells`,
+//! `--force-cells`), correcting edit-1 barcodes purely by edit distance or read
+//! abundance risks two errors:
+//!
+//! 1. **False merges** — absorbing a distinct low-count real cell that happens
+//!    to lie at edit distance 1 from a high-count cell (contaminating the larger
+//!    cell and destroying the smaller one).
+//! 2. **Missed rescues / ghost cells** — failing to collapse an edit-1
+//!    sequencing-error child barcode that either lies equidistant between two
+//!    candidate parents or accumulated enough reads to cross the cell cutoff.
+//!
+//! Following VERNIER's shared-molecule LBF formulation, we use a bounded-RAM
+//! two-pass streaming scan over `map.rad`:
+//!
+//! 1. Identify candidate `(child, parent)` pairs within the configured 1-edit
+//!    neighborhood where `count(parent) > count(child)` and
+//!    `count(parent) >= min_parent_reads`.
+//! 2. **Pass A**: collect sorted unique 64-bit `(target_set, UMI)` molecule
+//!    hashes *only* for candidate child barcodes, forming a compact filter set
+//!    `child_mol_set`, plus empirical per-position UMI base frequencies and
+//!    distinct observed target count.
+//! 3. **Pass B**: scan candidate parent barcodes and retain *only* molecule
+//!    hashes present in `child_mol_set` (strictly bounded RAM, 100% exact
+//!    shared-molecule recall, thread- and order-invariant).
+//! 4. Score each candidate `(child c, parent p)` by the Log-Bayes-Factor
+//!    combining read-count prior and exact `(target_set, UMI)` overlap, merge
+//!    `c -> argmax_p LBF(c, p)` iff `LBF > 0`, and path-compress chains to root
+//!    parents.
+
+use crate::barcode_correction::{BarcodeNeighborhood, for_each_candidate_parent};
+use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
+use bio_types::strand::Strand;
+use libradicl::header::RadPrelude;
+use libradicl::rad_types::TagRole;
+use libradicl::readers::ParallelRadReader;
+use libradicl::record::{
+    CollatableMappedRecord, ConvertiblePrimitiveInteger, KnownSize, MappedRecord, RecordContext,
+    UmiTaggedRecord,
+};
+use serde::Serialize;
+use slog::info;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Minimum read count required for a barcode to act as a candidate parent.
+pub const DEFAULT_MIN_PARENT_READS: u64 = 10;
+/// Maximum UMI length tracked for empirical anisotropic `M_eff` estimation.
+const MAX_UMI_LEN: usize = 32;
+/// Maximum hops during path compression to a root parent.
+const MAX_PATH_COMPRESSION_HOPS: usize = 8;
+/// Penalty per non-overlapping child molecule when at least one molecule overlaps.
+const LBF_NON_OVERLAP_PENALTY: f64 = 1.5;
+/// Penalty cap when a child shares zero molecules with a candidate parent.
+const LBF_ZERO_OVERLAP_CAP: f64 = 15.0;
+/// Per-molecule penalty when a child shares zero molecules with a candidate parent.
+const LBF_ZERO_OVERLAP_PER_MOL: f64 = 4.0;
+/// Prior ratio denominator (`n_p / (20 * n_c)`).
+const LBF_PRIOR_RATIO_DENOM: f64 = 20.0;
+/// Tie tolerance for deterministic lexicographic parent tie-breaking.
+const LBF_TIE_EPS: f64 = 1e-12;
+
+/// Configuration for whitelist-free shared-molecule LBF barcode deconvolution.
+#[derive(Debug, Clone, Copy)]
+pub struct LbfDeconvConfig {
+    pub barcode_len: u8,
+    pub umi_len: Option<usize>,
+    pub neighborhood: BarcodeNeighborhood,
+    pub min_parent_reads: u64,
+}
+
+/// Summary statistics recorded in `generate_permit_list.json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LbfDeconvStats {
+    pub candidate_children: usize,
+    pub candidate_parents: usize,
+    pub merged_barcodes: usize,
+    pub merged_reads: u64,
+    pub rejected_edit1_barcodes: usize,
+    pub n_targets_obs: u64,
+    pub m_eff: f64,
+}
+
+/// Result of LBF barcode deconvolution: a map from merged child barcodes to
+/// their path-compressed root parent barcodes, plus summary statistics.
+#[derive(Debug, Clone)]
+pub struct LbfDeconvResult {
+    pub remap: HashMap<u64, u64, ahash::RandomState>,
+    pub stats: LbfDeconvStats,
+}
+
+/// SplitMix64 avalanche finalizer (fast, deterministic, high-entropy 64-bit hash).
+#[inline(always)]
+pub fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Order-invariant, zero-allocation 64-bit hash of a read's reference target set.
+#[inline]
+pub fn hash_target_set(refs: &[u32]) -> u64 {
+    let mut acc = mix64(refs.len() as u64);
+    for &r in refs {
+        acc = acc.wrapping_add(mix64(r as u64));
+    }
+    mix64(acc)
+}
+
+/// 64-bit content hash for a `(target_set, UMI)` molecule observation.
+#[inline]
+pub fn molecule_hash(refs: &[u32], umi: u64) -> u64 {
+    mix64(hash_target_set(refs) ^ mix64(umi))
+}
+
+/// Count exact intersection size of two sorted, deduplicated `u64` slices.
+#[inline]
+fn sorted_intersection_count(a: &[u64], b: &[u64]) -> usize {
+    let (mut ia, mut ib, mut ov) = (0usize, 0usize, 0usize);
+    while ia < a.len() && ib < b.len() {
+        match a[ia].cmp(&b[ib]) {
+            std::cmp::Ordering::Equal => {
+                ov += 1;
+                ia += 1;
+                ib += 1;
+            }
+            std::cmp::Ordering::Less => ia += 1,
+            std::cmp::Ordering::Greater => ib += 1,
+        }
+    }
+    ov
+}
+
+/// Compute the Log-Bayes-Factor for merging child barcode `c` (`n_c` reads,
+/// `child_mol_count` distinct molecules) into candidate parent `p` (`n_p` reads)
+/// given `overlap` shared exact `(target_set, UMI)` molecules and background
+/// collision scale `p_rand_scale = 1 / (n_targets_obs * m_space)`.
+#[inline]
+pub fn score_lbf(
+    n_c: u64,
+    n_p: u64,
+    child_mol_count: usize,
+    overlap: usize,
+    p_rand_scale: f64,
+) -> f64 {
+    let non_ov = child_mol_count.saturating_sub(overlap);
+    let p_rand = ((n_p as f64) * p_rand_scale).clamp(1e-12, 0.5);
+    let lbf_mol = if overlap > 0 {
+        (overlap as f64) * (-p_rand.ln()) - LBF_NON_OVERLAP_PENALTY * (non_ov as f64)
+    } else {
+        -(LBF_ZERO_OVERLAP_PER_MOL * (child_mol_count as f64)).min(LBF_ZERO_OVERLAP_CAP)
+    };
+    let lbf_prior = ((n_p as f64) / (LBF_PRIOR_RATIO_DENOM * (n_c as f64)).max(1.0))
+        .max(1e-6)
+        .ln();
+    lbf_prior + lbf_mol
+}
+
+/// Build the candidate `(child -> parents)` graph from raw observed barcode
+/// read counts. A barcode `p` is a candidate parent of `c` iff `p` lies in `c`'s
+/// configured 1-edit neighborhood, `count(p) >= min_parent_reads`, and
+/// `count(p) > count(c)`.
+pub fn build_candidate_graph(
+    bc_counts: &HashMap<u64, u64, ahash::RandomState>,
+    config: LbfDeconvConfig,
+) -> (AHashMap<u64, Vec<u64>>, AHashSet<u64>) {
+    let mut parents_eligible: AHashMap<u64, u64> = AHashMap::new();
+    for (&bc, &cnt) in bc_counts {
+        if cnt >= config.min_parent_reads {
+            parents_eligible.insert(bc, cnt);
+        }
+    }
+    if parents_eligible.is_empty() {
+        return (AHashMap::new(), AHashSet::new());
+    }
+
+    let mut child_cands: AHashMap<u64, Vec<u64>> = AHashMap::new();
+    let mut parent_cbs: AHashSet<u64> = AHashSet::new();
+    let mut cands_buf: Vec<u64> = Vec::new();
+
+    for (&bc, &n_c) in bc_counts {
+        cands_buf.clear();
+        for_each_candidate_parent(bc, config.barcode_len, config.neighborhood, |nb| {
+            if let Some(&n_p) = parents_eligible.get(&nb)
+                && n_p > n_c
+            {
+                cands_buf.push(nb);
+            }
+        });
+        if !cands_buf.is_empty() {
+            cands_buf.sort_unstable();
+            cands_buf.dedup();
+            for &p in &cands_buf {
+                parent_cbs.insert(p);
+            }
+            child_cands.insert(bc, cands_buf.clone());
+        }
+    }
+
+    (child_cands, parent_cbs)
+}
+
+/// Score all candidate `(child, parent)` pairs using collected sorted molecule
+/// hash vectors, select positive-LBF merges with deterministic lexicographic
+/// tie-breaking, and path-compress merge chains to root parents.
+pub fn resolve_lbf_deconvolution(
+    bc_counts: &HashMap<u64, u64, ahash::RandomState>,
+    child_cands: &AHashMap<u64, Vec<u64>>,
+    child_mols: &AHashMap<u64, Vec<u64>>,
+    parent_mols: &AHashMap<u64, Vec<u64>>,
+    n_targets_obs: u64,
+    m_eff: f64,
+) -> LbfDeconvResult {
+    let m_space = m_eff.max(1000.0);
+    let n_targets = n_targets_obs.max(100);
+    let p_rand_scale = 1.0 / ((n_targets as f64) * m_space);
+
+    let mut direct_parent: AHashMap<u64, u64> = AHashMap::with_capacity(child_cands.len());
+    for (&child_bc, cands) in child_cands {
+        let Some(cm) = child_mols.get(&child_bc) else {
+            continue;
+        };
+        if cm.is_empty() {
+            continue;
+        }
+        let n_c = bc_counts.get(&child_bc).copied().unwrap_or(0);
+        let mut best_p = child_bc;
+        let mut best_lbf = 0.0f64;
+
+        for &parent_bc in cands {
+            let n_p = bc_counts.get(&parent_bc).copied().unwrap_or(0);
+            let ov = parent_mols
+                .get(&parent_bc)
+                .map_or(0, |pm| sorted_intersection_count(cm, pm));
+            let lbf = score_lbf(n_c, n_p, cm.len(), ov, p_rand_scale);
+            if lbf > best_lbf + LBF_TIE_EPS
+                || ((lbf - best_lbf).abs() <= LBF_TIE_EPS
+                    && lbf > 0.0
+                    && best_p != child_bc
+                    && parent_bc < best_p)
+            {
+                best_lbf = lbf;
+                best_p = parent_bc;
+            }
+        }
+        if best_p != child_bc {
+            direct_parent.insert(child_bc, best_p);
+        }
+    }
+
+    // Path compression to root parent (strictly acyclic since n_p > n_c on every edge).
+    let mut remap: HashMap<u64, u64, ahash::RandomState> = HashMap::with_capacity_and_hasher(
+        direct_parent.len(),
+        ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64),
+    );
+    let mut merged_reads = 0u64;
+    for (&child_bc, &p0) in &direct_parent {
+        let mut cur = p0;
+        for _ in 0..MAX_PATH_COMPRESSION_HOPS {
+            match direct_parent.get(&cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
+        }
+        if cur != child_bc {
+            remap.insert(child_bc, cur);
+            merged_reads += bc_counts.get(&child_bc).copied().unwrap_or(0);
+        }
+    }
+
+    let parent_set: AHashSet<u64> = child_cands
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .collect();
+    let merged_barcodes = remap.len();
+    let candidate_children = child_cands.len();
+    let rejected_edit1_barcodes = candidate_children.saturating_sub(merged_barcodes);
+
+    LbfDeconvResult {
+        remap,
+        stats: LbfDeconvStats {
+            candidate_children,
+            candidate_parents: parent_set.len(),
+            merged_barcodes,
+            merged_reads,
+            rejected_edit1_barcodes,
+            n_targets_obs: n_targets,
+            m_eff: m_space,
+        },
+    }
+}
+
+fn estimate_m_eff(
+    umi_len: Option<usize>,
+    pos_cnt: &[[u64; 4]; MAX_UMI_LEN],
+    pos_tot: &[u64; MAX_UMI_LEN],
+) -> f64 {
+    let Some(l) = umi_len.filter(|&l| (1..=MAX_UMI_LEN).contains(&l)) else {
+        return 1_000_000.0;
+    };
+    let uniform = 4.0f64.powi(l as i32);
+    let mut pm = 1.0f64;
+    for j in 0..l {
+        if pos_tot[j] < 20 {
+            return uniform;
+        }
+        let inv_t = 1.0 / (pos_tot[j] as f64);
+        let mut p2 = 0.0f64;
+        for &cnt in &pos_cnt[j] {
+            let pb = (cnt as f64) * inv_t;
+            p2 += pb * pb;
+        }
+        if !p2.is_finite() || p2 <= 0.0 {
+            return uniform;
+        }
+        pm *= 1.0 / p2;
+    }
+    if pm.is_finite() && pm > 1.0 {
+        pm
+    } else {
+        uniform
+    }
+}
+
+/// Extract declared UMI length from RAD read-tag roles or `ulen` file tag.
+pub fn resolve_umi_len(
+    prelude: &RadPrelude,
+    file_tag_map: &libradicl::rad_types::TagMap,
+) -> Option<usize> {
+    if let Some(len) = prelude.read_tags.tags.iter().find_map(|td| match td.role {
+        TagRole::Umi { len } if len > 0 => Some(len as usize),
+        _ => None,
+    }) {
+        return Some(len);
+    }
+    file_tag_map
+        .get("ulen")
+        .and_then(|v| {
+            let len: u16 = v.try_into().ok()?;
+            Some(len as usize)
+        })
+        .filter(|&l| l > 0)
+}
+
+/// Open `rad_path` as a fresh `ParallelRadReader` positioned right after the
+/// prelude and file tags.
+fn open_rad_reader<R>(
+    rad_path: &Path,
+    nworkers: usize,
+) -> anyhow::Result<ParallelRadReader<R, BufReader<File>>>
+where
+    R: MappedRecord,
+{
+    let file = File::open(rad_path).with_context(|| {
+        format!(
+            "could not reopen {} for shared-molecule LBF deconvolution",
+            rad_path.display()
+        )
+    })?;
+    let mut br = BufReader::new(file);
+    let prelude = RadPrelude::from_bytes(&mut br)
+        .with_context(|| format!("could not read RAD prelude from {}", rad_path.display()))?;
+    let file_tag_map = prelude
+        .file_tags
+        .parse_tags_from_bytes(&mut br)
+        .with_context(|| format!("could not read RAD file tags from {}", rad_path.display()))?;
+    Ok(ParallelRadReader::<R, _>::from_prelude_and_file_tag_map(
+        br,
+        prelude,
+        file_tag_map,
+        NonZeroUsize::new(nworkers.max(1)).unwrap(),
+    ))
+}
+
+/// Run bounded-RAM two-pass shared-`(target, UMI)` LBF barcode deconvolution
+/// over `rad_path`.
+pub fn run_lbf_deconvolution_from_rad<B, R>(
+    rad_path: &Path,
+    expected_ori: Strand,
+    bc_counts: &HashMap<u64, u64, ahash::RandomState>,
+    config: LbfDeconvConfig,
+    nworkers: usize,
+    log: &slog::Logger,
+) -> anyhow::Result<LbfDeconvResult>
+where
+    B: ConvertiblePrimitiveInteger,
+    u64: From<B>,
+    R: MappedRecord + CollatableMappedRecord<B> + UmiTaggedRecord + KnownSize,
+    <R as MappedRecord>::ParsingContext: RecordContext + Clone + Send,
+{
+    let (child_cands, parent_cbs) = build_candidate_graph(bc_counts, config);
+    if child_cands.is_empty() {
+        let m_eff = config
+            .umi_len
+            .map_or(1_000_000.0, |l| 4.0f64.powi(l.min(MAX_UMI_LEN) as i32));
+        info!(
+            log,
+            "LBF barcode deconvolution: no edit-1 candidate children found; skipping molecule passes"
+        );
+        return Ok(LbfDeconvResult {
+            remap: HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64)),
+            stats: LbfDeconvStats {
+                candidate_children: 0,
+                candidate_parents: 0,
+                merged_barcodes: 0,
+                merged_reads: 0,
+                rejected_edit1_barcodes: 0,
+                n_targets_obs: 100,
+                m_eff: m_eff.max(1000.0),
+            },
+        });
+    }
+
+    let child_set: Arc<AHashSet<u64>> = Arc::new(child_cands.keys().copied().collect());
+    let parent_set: Arc<AHashSet<u64>> = Arc::new(parent_cbs);
+
+    // Pass A: collect molecule hashes ONLY for candidate child barcodes,
+    // plus observed target count and empirical UMI base composition.
+    let mut reader_a = open_rad_reader::<R>(rad_path, nworkers)?;
+    let ref_count = reader_a.prelude.hdr.ref_count as usize;
+    let umi_len = config.umi_len.filter(|&l| (1..=MAX_UMI_LEN).contains(&l));
+
+    let (mut child_mols, seen_targets, pos_cnt, pos_tot) = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(nworkers);
+        for _ in 0..nworkers {
+            let chunks = reader_a.chunk_iter();
+            let child_set = child_set.clone();
+            handles.push(s.spawn(move || {
+                let mut local_mols: AHashMap<u64, Vec<u64>> = AHashMap::new();
+                let mut local_seen = vec![0u8; ref_count];
+                let mut local_pos_cnt = [[0u64; 4]; MAX_UMI_LEN];
+                let mut local_pos_tot = [0u64; MAX_UMI_LEN];
+
+                for meta in chunks {
+                    for c in meta.iter() {
+                        for r in &c.reads {
+                            if !r.has_alignment_on_strand(expected_ori) {
+                                continue;
+                            }
+                            let refs = r.refs();
+                            if refs.is_empty() {
+                                continue;
+                            }
+                            let first_ref = refs[0] as usize;
+                            if first_ref < local_seen.len() {
+                                local_seen[first_ref] = 1;
+                            }
+                            let bc: u64 = r.collate_key().into();
+                            if child_set.contains(&bc) {
+                                let umi = r.umi();
+                                let mh = molecule_hash(refs, umi);
+                                local_mols.entry(bc).or_default().push(mh);
+                                if let Some(l) = umi_len {
+                                    for j in 0..l {
+                                        let b = ((umi >> (2 * j)) & 0x3) as usize;
+                                        local_pos_cnt[j][b] += 1;
+                                        local_pos_tot[j] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (local_mols, local_seen, local_pos_cnt, local_pos_tot)
+            }));
+        }
+
+        let _ = reader_a.start_chunk_parsing(None::<fn(u64, u64)>);
+
+        let mut merged_mols: AHashMap<u64, Vec<u64>> = AHashMap::with_capacity(child_set.len());
+        let mut merged_seen = vec![0u8; ref_count];
+        let mut merged_pos_cnt = [[0u64; 4]; MAX_UMI_LEN];
+        let mut merged_pos_tot = [0u64; MAX_UMI_LEN];
+
+        for h in handles {
+            let (lm, ls, lpc, lpt) = h.join().expect("LBF Pass A worker panicked");
+            for (bc, mut v) in lm {
+                merged_mols.entry(bc).or_default().append(&mut v);
+            }
+            for (dst, src) in merged_seen.iter_mut().zip(ls.iter()) {
+                *dst |= *src;
+            }
+            for j in 0..MAX_UMI_LEN {
+                merged_pos_tot[j] += lpt[j];
+                for b in 0..4 {
+                    merged_pos_cnt[j][b] += lpc[j][b];
+                }
+            }
+        }
+        (merged_mols, merged_seen, merged_pos_cnt, merged_pos_tot)
+    });
+
+    let n_targets_obs = seen_targets.iter().filter(|&&b| b != 0).count() as u64;
+    let m_eff = estimate_m_eff(umi_len, &pos_cnt, &pos_tot);
+
+    let mut child_mol_set: AHashSet<u64> = AHashSet::new();
+    for mv in child_mols.values_mut() {
+        mv.sort_unstable();
+        mv.dedup();
+        child_mol_set.extend(mv.iter().copied());
+    }
+
+    // Pass B: stream candidate parents and retain ONLY hashes matching `child_mol_set`.
+    let mut parent_mols: AHashMap<u64, Vec<u64>> = AHashMap::new();
+    if !child_mol_set.is_empty() {
+        let child_mol_set = Arc::new(child_mol_set);
+        let mut reader_b = open_rad_reader::<R>(rad_path, nworkers)?;
+
+        parent_mols = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nworkers);
+            for _ in 0..nworkers {
+                let chunks = reader_b.chunk_iter();
+                let parent_set = parent_set.clone();
+                let child_mol_set = child_mol_set.clone();
+                handles.push(s.spawn(move || {
+                    let mut local_pm: AHashMap<u64, Vec<u64>> = AHashMap::new();
+                    for meta in chunks {
+                        for c in meta.iter() {
+                            for r in &c.reads {
+                                if !r.has_alignment_on_strand(expected_ori) {
+                                    continue;
+                                }
+                                let bc: u64 = r.collate_key().into();
+                                if !parent_set.contains(&bc) {
+                                    continue;
+                                }
+                                let refs = r.refs();
+                                if refs.is_empty() {
+                                    continue;
+                                }
+                                let mh = molecule_hash(refs, r.umi());
+                                if child_mol_set.contains(&mh) {
+                                    local_pm.entry(bc).or_default().push(mh);
+                                }
+                            }
+                        }
+                    }
+                    local_pm
+                }));
+            }
+
+            let _ = reader_b.start_chunk_parsing(None::<fn(u64, u64)>);
+
+            let mut merged_pm: AHashMap<u64, Vec<u64>> = AHashMap::new();
+            for h in handles {
+                let lpm = h.join().expect("LBF Pass B worker panicked");
+                for (bc, mut v) in lpm {
+                    merged_pm.entry(bc).or_default().append(&mut v);
+                }
+            }
+            merged_pm
+        });
+
+        for mv in parent_mols.values_mut() {
+            mv.sort_unstable();
+            mv.dedup();
+        }
+    }
+
+    let result = resolve_lbf_deconvolution(
+        bc_counts,
+        &child_cands,
+        &child_mols,
+        &parent_mols,
+        n_targets_obs,
+        m_eff,
+    );
+    info!(
+        log,
+        "LBF barcode deconvolution: {} candidate children ({} candidate parents) -> {} merged ({} reads), {} edit-1 rejected (n_targets_obs={}, M_eff={:.1})",
+        result.stats.candidate_children,
+        result.stats.candidate_parents,
+        result.stats.merged_barcodes,
+        result.stats.merged_reads,
+        result.stats.rejected_edit1_barcodes,
+        result.stats.n_targets_obs,
+        result.stats.m_eff
+    );
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_counts(pairs: &[(u64, u64)]) -> HashMap<u64, u64, ahash::RandomState> {
+        let mut m = HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
+        for &(k, v) in pairs {
+            m.insert(k, v);
+        }
+        m
+    }
+
+    #[test]
+    fn shared_molecules_rescue_error_child_and_reject_independent_cell() {
+        // Parent P = 0 (2000 reads)
+        // Error child C_err = 1 (Hamming-1 from P, 20 reads, shares 8 of 10 molecules with P)
+        // Distinct real cell C_real = 2 (Hamming-1 from P, 50 reads, shares 0 of 20 molecules with P)
+        let p = 0u64;
+        let c_err = 1u64; // 0b00_01: Hamming-1 from P at pos 0
+        let c_real = 4u64; // 0b01_00: Hamming-1 from P at pos 1 (Hamming-2 from c_err)
+        let bc_counts = map_counts(&[(p, 2000), (c_err, 20), (c_real, 50)]);
+        let config = LbfDeconvConfig {
+            barcode_len: 16,
+            umi_len: Some(12),
+            neighborhood: BarcodeNeighborhood::HammingOne,
+            min_parent_reads: 10,
+        };
+        let (child_cands, _) = build_candidate_graph(&bc_counts, config);
+        assert_eq!(child_cands.get(&c_err), Some(&vec![p]));
+        assert_eq!(child_cands.get(&c_real), Some(&vec![p]));
+
+        let mut child_mols = AHashMap::new();
+        let mut parent_mols = AHashMap::new();
+        let err_mols: Vec<u64> = (100..110).collect();
+        let real_mols: Vec<u64> = (500..520).collect();
+        let p_mols: Vec<u64> = (100..108).collect(); // shares 8 with c_err, 0 with c_real
+        child_mols.insert(c_err, err_mols);
+        child_mols.insert(c_real, real_mols);
+        parent_mols.insert(p, p_mols);
+
+        let res = resolve_lbf_deconvolution(
+            &bc_counts,
+            &child_cands,
+            &child_mols,
+            &parent_mols,
+            10_000,
+            1_000_000.0,
+        );
+        assert_eq!(res.remap.get(&c_err), Some(&p));
+        assert_eq!(res.remap.get(&c_real), None);
+        assert_eq!(res.stats.merged_barcodes, 1);
+        assert_eq!(res.stats.rejected_edit1_barcodes, 1);
+    }
+
+    #[test]
+    fn ambiguous_child_between_two_parents_resolves_to_molecule_sharing_parent() {
+        // Parent P1 = 0b00_00 (1000 reads), Parent P2 = 0b01_01 (1200 reads)
+        // Child C = 0b00_01 (Hamming-1 from BOTH P1 and P2, 10 reads)
+        // Even though P2 has MORE reads than P1, C shares molecules ONLY with P1!
+        let p1 = 0b00_00u64;
+        let p2 = 0b01_01u64;
+        let child = 0b00_01u64;
+        let bc_counts = map_counts(&[(p1, 1000), (p2, 1200), (child, 10)]);
+        let config = LbfDeconvConfig {
+            barcode_len: 16,
+            umi_len: Some(12),
+            neighborhood: BarcodeNeighborhood::HammingOne,
+            min_parent_reads: 10,
+        };
+        let (child_cands, _) = build_candidate_graph(&bc_counts, config);
+        assert_eq!(child_cands.get(&child), Some(&vec![p1, p2]));
+
+        let mut child_mols = AHashMap::new();
+        let mut parent_mols = AHashMap::new();
+        child_mols.insert(child, vec![10, 20, 30]);
+        parent_mols.insert(p1, vec![10, 20]); // 2 shared molecules
+        parent_mols.insert(p2, vec![]); // 0 shared molecules
+
+        let res = resolve_lbf_deconvolution(
+            &bc_counts,
+            &child_cands,
+            &child_mols,
+            &parent_mols,
+            10_000,
+            1_000_000.0,
+        );
+        assert_eq!(res.remap.get(&child), Some(&p1));
+    }
+
+    #[test]
+    fn path_compression_collapses_two_hop_error_chain_to_root() {
+        // Root P = 0b00_00 (5000 reads)
+        // Mid  M = 0b00_01 (Hamming-1 from P, 100 reads, shares molecules with P)
+        // Leaf L = 0b01_01 (Hamming-1 from M, 5 reads, shares molecules with M)
+        let root = 0b00_00u64;
+        let mid = 0b00_01u64;
+        let leaf = 0b01_01u64;
+        let bc_counts = map_counts(&[(root, 5000), (mid, 100), (leaf, 5)]);
+        let config = LbfDeconvConfig {
+            barcode_len: 16,
+            umi_len: Some(12),
+            neighborhood: BarcodeNeighborhood::HammingOne,
+            min_parent_reads: 10,
+        };
+        let (child_cands, _) = build_candidate_graph(&bc_counts, config);
+        let mut child_mols = AHashMap::new();
+        let mut parent_mols = AHashMap::new();
+        child_mols.insert(mid, vec![1, 2, 3, 4]);
+        child_mols.insert(leaf, vec![2, 3]);
+        parent_mols.insert(root, vec![1, 2, 3, 4]);
+        parent_mols.insert(mid, vec![2, 3]);
+
+        let res = resolve_lbf_deconvolution(
+            &bc_counts,
+            &child_cands,
+            &child_mols,
+            &parent_mols,
+            10_000,
+            1_000_000.0,
+        );
+        assert_eq!(res.remap.get(&mid), Some(&root));
+        assert_eq!(res.remap.get(&leaf), Some(&root));
+    }
+
+    #[test]
+    fn equal_lbf_tie_breaks_deterministically_by_smallest_barcode() {
+        let p1 = 0b00_00u64;
+        let p2 = 0b01_01u64;
+        let child = 0b00_01u64;
+        let bc_counts = map_counts(&[(p1, 1000), (p2, 1000), (child, 5)]);
+        let config = LbfDeconvConfig {
+            barcode_len: 16,
+            umi_len: Some(12),
+            neighborhood: BarcodeNeighborhood::HammingOne,
+            min_parent_reads: 10,
+        };
+        let (child_cands, _) = build_candidate_graph(&bc_counts, config);
+        let mut child_mols = AHashMap::new();
+        let mut parent_mols = AHashMap::new();
+        child_mols.insert(child, vec![42, 43]);
+        parent_mols.insert(p1, vec![42]);
+        parent_mols.insert(p2, vec![42]);
+
+        let res = resolve_lbf_deconvolution(
+            &bc_counts,
+            &child_cands,
+            &child_mols,
+            &parent_mols,
+            10_000,
+            1_000_000.0,
+        );
+        assert_eq!(res.remap.get(&child), Some(&p1));
+    }
+}
