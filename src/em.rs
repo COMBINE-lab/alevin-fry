@@ -38,10 +38,12 @@ const SQUAREM_MSTEP: f64 = 4.0;
 const SQUAREM_MAX_STEP: f64 = 1e6;
 const SQUAREM_NORM_EPS: f64 = 1e-30;
 
-/// Compact support-sized scratch vectors for monotone S3 SQUAREM in `f64`.
+/// Compact scratch vectors for monotone S3 SQUAREM and flat CSR connected-
+/// component decomposition in `f64`.
 ///
-/// Sized to `support.len()` rather than `num_alphas`, so idle workers retain
-/// only a few kilobytes of L1/L2-friendly buffers.
+/// Sized to the cell's ambiguous features rather than `num_alphas`, so idle
+/// workers retain only a few kilobytes of L1/L2-friendly buffers and pay zero
+/// per-cell heap allocations inside EM after warm-up.
 #[derive(Debug, Default)]
 struct SquaremWork {
     t0: Vec<f64>,
@@ -49,15 +51,31 @@ struct SquaremWork {
     t2: Vec<f64>,
     tq: Vec<f64>,
     ts: Vec<f64>,
+    uniq: Vec<f64>,
+    // Flat CSR component-decomposition scratch (reused across cells).
+    feats: Vec<u32>,
+    parent: Vec<u32>,
+    comp_id_of_root: Vec<u32>,
+    comp_of_feat: Vec<u32>,
+    comp_local_idx: Vec<u32>,
+    comp_feat_counts: Vec<u32>,
+    comp_feat_offsets: Vec<u32>,
+    comp_feats_flat: Vec<u32>,
+    cls_label_pool: Vec<u32>,
+    cls_raw: Vec<(u32, u32, u32, f64)>, // (cid, pool_start, len, count)
+    comp_cls_counts: Vec<u32>,
+    comp_cls_offsets: Vec<u32>,
+    comp_cls_flat: Vec<(u32, u32, f64)>, // (pool_start, len, count)
 }
 
 impl SquaremWork {
-    fn resize(&mut self, len: usize) {
+    fn resize_vectors(&mut self, len: usize) {
         self.t0.resize(len, 0.0);
         self.t1.resize(len, 0.0);
         self.t2.resize(len, 0.0);
         self.tq.resize(len, 0.0);
         self.ts.resize(len, 0.0);
+        self.uniq.resize(len, 0.0);
     }
 }
 
@@ -76,18 +94,17 @@ fn em_converged(prev: &[f64], next: &[f64]) -> bool {
 /// Run monotone S3 SQUAREM (Varadhan & Roland 2008) with adaptive trust-region
 /// `step_max` in `f64` over a compact contiguous component `[0..k)`.
 ///
-/// `work.t0[..k]` must hold the initial estimate on entry and holds the
-/// converged estimate on exit. Returns the number of EM evaluations performed.
-///
-/// When `loglik_fn` is `Some`, a SQUAREM jump is accepted only if it preserves
-/// total molecule mass and does not decrease the exact incomplete-data
-/// log-likelihood (`ll(ts) >= ll(t2)`). When `loglik_fn` is `None` (coupled
-/// USA fixed-point iteration), a jump is accepted only if it preserves mass and
-/// does not increase the fixed-point residual `||F(ts) - ts||_2 <= ||t2 - t1||_2`,
-/// reusing `F(ts)` as the next iteration's `t1` with zero wasted evaluations.
+/// `t0[..k]` must hold the initial estimate on entry and holds the converged
+/// estimate on exit. `t1, t2, tq, ts` are scratch slices of length `>= k`.
+/// Returns the number of EM evaluations performed.
+#[allow(clippy::too_many_arguments)]
 fn run_squarem_compact<FStep, FLogLik>(
     k: usize,
-    work: &mut SquaremWork,
+    t0: &mut [f64],
+    t1: &mut [f64],
+    t2: &mut [f64],
+    tq: &mut [f64],
+    ts: &mut [f64],
     mut step_fn: FStep,
     mut loglik_fn: Option<FLogLik>,
 ) -> u32
@@ -105,31 +122,31 @@ where
 
     while evals < MAX_ITER {
         if !have_t1 {
-            work.t1[..k].fill(0.0);
-            step_fn(&work.t0[..k], &mut work.t1[..k]);
+            t1[..k].fill(0.0);
+            step_fn(&t0[..k], &mut t1[..k]);
             evals += 1;
 
-            if evals >= MIN_ITER && em_converged(&work.t0[..k], &work.t1[..k]) {
-                work.t0[..k].copy_from_slice(&work.t1[..k]);
+            if evals >= MIN_ITER && em_converged(&t0[..k], &t1[..k]) {
+                t0[..k].copy_from_slice(&t1[..k]);
                 break;
             }
             if evals >= MAX_ITER {
-                work.t0[..k].copy_from_slice(&work.t1[..k]);
+                t0[..k].copy_from_slice(&t1[..k]);
                 break;
             }
         }
         have_t1 = false;
 
-        work.t2[..k].fill(0.0);
-        step_fn(&work.t1[..k], &mut work.t2[..k]);
+        t2[..k].fill(0.0);
+        step_fn(&t1[..k], &mut t2[..k]);
         evals += 1;
 
-        if evals >= MIN_ITER && em_converged(&work.t1[..k], &work.t2[..k]) {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+        if evals >= MIN_ITER && em_converged(&t1[..k], &t2[..k]) {
+            t0[..k].copy_from_slice(&t2[..k]);
             break;
         }
         if evals >= MAX_ITER {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            t0[..k].copy_from_slice(&t2[..k]);
             break;
         }
 
@@ -137,8 +154,8 @@ where
         let mut v2 = 0.0_f64;
         let mut res_t1_t2_sq = 0.0_f64;
         for i in 0..k {
-            let r = work.t1[i] - work.t0[i];
-            let d = work.t2[i] - work.t1[i];
+            let r = t1[i] - t0[i];
+            let d = t2[i] - t1[i];
             let v = d - r;
             r2 += r * r;
             v2 += v * v;
@@ -146,23 +163,23 @@ where
         }
 
         if v2 <= SQUAREM_NORM_EPS || r2 <= SQUAREM_NORM_EPS {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            t0[..k].copy_from_slice(&t2[..k]);
             continue;
         }
         let ratio = r2 / v2;
         if !ratio.is_finite() {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            t0[..k].copy_from_slice(&t2[..k]);
             continue;
         }
         let mut s = ratio.sqrt().clamp(SQUAREM_MIN_STEP, step_max);
         if s <= SQUAREM_MIN_STEP {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            t0[..k].copy_from_slice(&t2[..k]);
             continue;
         }
         let hit_step_max = s >= step_max;
 
-        let sum_t2: f64 = work.t2[..k].iter().sum();
-        let ll_t2 = loglik_fn.as_mut().and_then(|ll| ll(&work.t2[..k]));
+        let sum_t2: f64 = t2[..k].iter().sum();
+        let ll_t2 = loglik_fn.as_mut().and_then(|ll| ll(&t2[..k]));
 
         let mut accepted = false;
         for attempt in 0..2 {
@@ -170,33 +187,33 @@ where
                 break;
             }
             for i in 0..k {
-                let r = work.t1[i] - work.t0[i];
-                let v = (work.t2[i] - work.t1[i]) - r;
-                let cand = work.t0[i] + 2.0 * s * r + s * s * v;
-                work.tq[i] = if cand.is_finite() && cand > 0.0 {
+                let r = t1[i] - t0[i];
+                let v = (t2[i] - t1[i]) - r;
+                let cand = t0[i] + 2.0 * s * r + s * s * v;
+                tq[i] = if cand.is_finite() && cand > 0.0 {
                     cand
                 } else {
                     0.0
                 };
             }
 
-            work.ts[..k].fill(0.0);
-            step_fn(&work.tq[..k], &mut work.ts[..k]);
+            ts[..k].fill(0.0);
+            step_fn(&tq[..k], &mut ts[..k]);
             evals += 1;
 
-            let sum_ts: f64 = work.ts[..k].iter().sum();
+            let sum_ts: f64 = ts[..k].iter().sum();
             let mass_ok = sum_ts.is_finite()
                 && sum_t2.is_finite()
                 && (sum_ts - sum_t2).abs() <= 1e-6 * sum_t2.max(1.0);
 
             if let Some(ref mut ll) = loglik_fn {
                 if mass_ok
-                    && let (Some(v_ts), Some(v_t2)) = (ll(&work.ts[..k]), ll_t2)
+                    && let (Some(v_ts), Some(v_t2)) = (ll(&ts[..k]), ll_t2)
                     && v_ts.is_finite()
                     && v_t2.is_finite()
                     && v_ts >= v_t2
                 {
-                    work.t0[..k].copy_from_slice(&work.ts[..k]);
+                    t0[..k].copy_from_slice(&ts[..k]);
                     accepted = true;
                     if attempt == 0 && hit_step_max {
                         step_max = (step_max * SQUAREM_MSTEP).min(SQUAREM_MAX_STEP);
@@ -204,23 +221,23 @@ where
                     break;
                 }
             } else if mass_ok && evals < MAX_ITER {
-                work.t1[..k].fill(0.0);
-                step_fn(&work.ts[..k], &mut work.t1[..k]);
+                t1[..k].fill(0.0);
+                step_fn(&ts[..k], &mut t1[..k]);
                 evals += 1;
 
                 let mut res_new_sq = 0.0_f64;
                 for i in 0..k {
-                    let d = work.t1[i] - work.ts[i];
+                    let d = t1[i] - ts[i];
                     res_new_sq += d * d;
                 }
                 if res_new_sq.is_finite() && res_new_sq <= res_t1_t2_sq {
-                    work.t0[..k].copy_from_slice(&work.ts[..k]);
+                    t0[..k].copy_from_slice(&ts[..k]);
                     accepted = true;
                     if attempt == 0 && hit_step_max {
                         step_max = (step_max * SQUAREM_MSTEP).min(SQUAREM_MAX_STEP);
                     }
-                    if evals >= MIN_ITER && em_converged(&work.t0[..k], &work.t1[..k]) {
-                        work.t0[..k].copy_from_slice(&work.t1[..k]);
+                    if evals >= MIN_ITER && em_converged(&t0[..k], &t1[..k]) {
+                        t0[..k].copy_from_slice(&t1[..k]);
                         return evals;
                     }
                     have_t1 = true;
@@ -231,7 +248,7 @@ where
         }
 
         if !accepted {
-            work.t0[..k].copy_from_slice(&work.t2[..k]);
+            t0[..k].copy_from_slice(&t2[..k]);
             step_max = (step_max * 0.5).max(SQUAREM_INIT_STEP_MAX);
         }
     }
@@ -264,121 +281,212 @@ fn uf_union(parent: &mut [u32], a: u32, b: u32) {
 
 /// Solves a standard (non-USA, unit-weight) EM problem by decomposing the
 /// ambiguous equivalence classes into independent connected components and
-/// running monotone `f64` SQUAREM on each component independently.
+/// running monotone `f64` SQUAREM on each component independently using flat
+/// reusable CSR buffers (zero per-cell heap allocations after warm-up).
 ///
 /// Singleton-only features never interact with any ambiguous class and keep
-/// their exact unique counts untouched. `unique_counts` holds the per-feature
-/// singleton count for every feature in `ambig_feats` (or `0.0`), and the
-/// solved estimates are emitted via `emit(global_feature_id, value_f64)`.
+/// their exact unique counts untouched. `access(idx, None)` reads the existing
+/// singleton count for `idx`; `access(idx, Some(val))` stores the solved value.
 #[allow(clippy::too_many_arguments)]
-fn solve_standard_components<'a, I, FUnique, FEmit>(
+fn solve_standard_components<'a, I, FAccess>(
     multi_classes: I,
     num_alphas: usize,
     init_type: EmInitType,
     do_last_round: bool,
     work: &mut SquaremWork,
-    mut unique_count_of: FUnique,
-    mut emit: FEmit,
+    mut access: FAccess,
 ) -> u32
 where
     I: IntoIterator<Item = (&'a [u32], u32)>,
-    FUnique: FnMut(u32) -> f64,
-    FEmit: FnMut(u32, f64),
+    FAccess: FnMut(u32, Option<f64>) -> f64,
 {
-    let classes: Vec<(&'a [u32], u32)> = multi_classes
-        .into_iter()
-        .filter(|(labels, count)| labels.len() > 1 && *count > 0)
-        .collect();
-    if classes.is_empty() {
+    let SquaremWork {
+        t0,
+        t1,
+        t2,
+        tq,
+        ts,
+        uniq,
+        feats,
+        parent,
+        comp_id_of_root,
+        comp_of_feat,
+        comp_local_idx,
+        comp_feat_counts,
+        comp_feat_offsets,
+        comp_feats_flat,
+        cls_label_pool,
+        cls_raw,
+        comp_cls_counts,
+        comp_cls_offsets,
+        comp_cls_flat,
+    } = work;
+
+    // Collect raw multi-label classes into flat label pool + span list in one pass.
+    feats.clear();
+    cls_label_pool.clear();
+    cls_raw.clear();
+    for (labels, count) in multi_classes {
+        if labels.len() > 1 && count > 0 {
+            let start = cls_label_pool.len() as u32;
+            cls_label_pool.extend_from_slice(labels);
+            feats.extend_from_slice(labels);
+            cls_raw.push((0, start, labels.len() as u32, count as f64));
+        }
+    }
+    if cls_raw.is_empty() {
         return 0;
     }
 
-    // Collect sorted unique features participating in multi-label classes.
-    let mut feats: Vec<u32> = Vec::new();
-    for &(labels, _) in &classes {
-        feats.extend_from_slice(labels);
-    }
     feats.sort_unstable();
     feats.dedup();
     let n_feats = feats.len();
 
-    // Union-find over 0..n_feats.
-    let mut parent: Vec<u32> = (0..n_feats as u32).collect();
-    for &(labels, _) in &classes {
-        let first = feats.binary_search(&labels[0]).unwrap() as u32;
-        for &l in &labels[1..] {
-            let idx = feats.binary_search(&l).unwrap() as u32;
-            uf_union(&mut parent, first, idx);
+    // Union-find over 0..n_feats; also rewrite cls_label_pool in place to
+    // indices in `0..n_feats` so we never binary-search a second time.
+    parent.clear();
+    parent.extend(0..n_feats as u32);
+    for &(_, start, len, _) in cls_raw.iter() {
+        let s = start as usize;
+        let e = s + len as usize;
+        let first = feats.binary_search(&cls_label_pool[s]).unwrap() as u32;
+        cls_label_pool[s] = first;
+        for slot in &mut cls_label_pool[s + 1..e] {
+            let idx = feats.binary_search(slot).unwrap() as u32;
+            *slot = idx;
+            uf_union(parent, first, idx);
         }
     }
 
     // Assign compact component IDs in ascending order of minimum feature ID.
-    let mut comp_id_of_root = vec![u32::MAX; n_feats];
-    let mut comp_of_feat = vec![0u32; n_feats];
-    let mut comp_local_idx = vec![0u32; n_feats];
-    let mut comp_feats: Vec<Vec<u32>> = Vec::new();
+    comp_id_of_root.clear();
+    comp_id_of_root.resize(n_feats, u32::MAX);
+    comp_of_feat.clear();
+    comp_of_feat.resize(n_feats, 0);
+    comp_local_idx.clear();
+    comp_local_idx.resize(n_feats, 0);
+    comp_feat_counts.clear();
 
     for i in 0..n_feats {
-        let root = uf_find(&mut parent, i as u32) as usize;
+        let root = uf_find(parent, i as u32) as usize;
         let cid = if comp_id_of_root[root] == u32::MAX {
-            let id = comp_feats.len() as u32;
+            let id = comp_feat_counts.len() as u32;
             comp_id_of_root[root] = id;
-            comp_feats.push(Vec::new());
+            comp_feat_counts.push(0);
             id
         } else {
             comp_id_of_root[root]
         };
         comp_of_feat[i] = cid;
-        comp_local_idx[i] = comp_feats[cid as usize].len() as u32;
-        comp_feats[cid as usize].push(feats[i]);
+        comp_local_idx[i] = comp_feat_counts[cid as usize];
+        comp_feat_counts[cid as usize] += 1;
     }
 
-    // Partition multi-label classes into their components with compact local
-    // label indices in 0..comp_len.
-    let n_comps = comp_feats.len();
-    let mut comp_classes: Vec<Vec<(Vec<u32>, f64)>> = vec![Vec::new(); n_comps];
-    for &(labels, count) in &classes {
-        let first_idx = feats.binary_search(&labels[0]).unwrap();
-        let cid = comp_of_feat[first_idx] as usize;
-        let local_labels: Vec<u32> = labels
-            .iter()
-            .map(|l| comp_local_idx[feats.binary_search(l).unwrap()])
-            .collect();
-        comp_classes[cid].push((local_labels, count as f64));
+    // Build CSR of component feature lists.
+    let n_comps = comp_feat_counts.len();
+    comp_feat_offsets.clear();
+    comp_feat_offsets.reserve(n_comps + 1);
+    let mut acc = 0u32;
+    for &c in comp_feat_counts.iter() {
+        comp_feat_offsets.push(acc);
+        acc += c;
+    }
+    comp_feat_offsets.push(acc);
+    comp_feats_flat.clear();
+    comp_feats_flat.resize(n_feats, 0);
+    for i in 0..n_feats {
+        let cid = comp_of_feat[i] as usize;
+        let pos = comp_feat_offsets[cid] + comp_local_idx[i];
+        comp_feats_flat[pos as usize] = feats[i];
+    }
+
+    // Remap class labels in place to component-local indices `0..comp_len` and
+    // group classes by component in CSR layout.
+    comp_cls_counts.clear();
+    comp_cls_counts.resize(n_comps, 0);
+    for (cid_slot, start, len, _) in cls_raw.iter_mut() {
+        let s = *start as usize;
+        let e = s + *len as usize;
+        let cid = comp_of_feat[cls_label_pool[s] as usize];
+        *cid_slot = cid;
+        comp_cls_counts[cid as usize] += 1;
+        for slot in &mut cls_label_pool[s..e] {
+            *slot = comp_local_idx[*slot as usize];
+        }
+    }
+
+    comp_cls_offsets.clear();
+    comp_cls_offsets.reserve(n_comps + 1);
+    let mut cls_acc = 0u32;
+    for &c in comp_cls_counts.iter() {
+        comp_cls_offsets.push(cls_acc);
+        cls_acc += c;
+    }
+    comp_cls_offsets.push(cls_acc);
+    comp_cls_flat.clear();
+    comp_cls_flat.resize(cls_raw.len(), (0, 0, 0.0));
+    comp_cls_counts.fill(0);
+    for &(cid, start, len, count) in cls_raw.iter() {
+        let c = cid as usize;
+        let pos = (comp_cls_offsets[c] + comp_cls_counts[c]) as usize;
+        comp_cls_counts[c] += 1;
+        comp_cls_flat[pos] = (start, len, count);
     }
 
     let mut rng = rand::rng();
     let uni_prior = 1.0 / (num_alphas as f64);
     let mut total_evals = 0u32;
 
-    for (cid, g_feats) in comp_feats.iter().enumerate() {
+    for cid in 0..n_comps {
+        let f_start = comp_feat_offsets[cid] as usize;
+        let f_end = comp_feat_offsets[cid + 1] as usize;
+        let g_feats = &comp_feats_flat[f_start..f_end];
         let k = g_feats.len();
-        work.resize(k);
-        let mut uniq = vec![0.0_f64; k];
+
+        if t0.len() < k {
+            t0.resize(k, 0.0);
+            t1.resize(k, 0.0);
+            t2.resize(k, 0.0);
+            tq.resize(k, 0.0);
+            ts.resize(k, 0.0);
+            uniq.resize(k, 0.0);
+        }
+
         for (li, &gf) in g_feats.iter().enumerate() {
-            let u = unique_count_of(gf);
+            let u = access(gf, None);
             uniq[li] = u;
-            work.t0[li] = match init_type {
+            t0[li] = match init_type {
                 EmInitType::Uniform => uni_prior,
                 EmInitType::Informative => (u + 0.5) * 1e-3,
                 EmInitType::Random => rng.random::<f64>() + 1e-5,
             };
         }
 
-        // Sort classes deterministically within the component so results do
-        // not depend on HashMap iteration order.
-        let mut c_classes = std::mem::take(&mut comp_classes[cid]);
-        c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let c_start = comp_cls_offsets[cid] as usize;
+        let c_end = comp_cls_offsets[cid + 1] as usize;
+        let c_classes = &mut comp_cls_flat[c_start..c_end];
+        if c_classes.len() > 1 {
+            c_classes.sort_unstable_by(|a, b| {
+                let la = &cls_label_pool[a.0 as usize..(a.0 + a.1) as usize];
+                let lb = &cls_label_pool[b.0 as usize..(b.0 + b.1) as usize];
+                la.cmp(lb)
+            });
+        }
+
+        let uniq_slice = &uniq[..k];
+        let pool = cls_label_pool.as_slice();
+        let classes_ref = &*c_classes;
 
         let step_comp = |a_in: &[f64], a_out: &mut [f64]| {
-            a_out.copy_from_slice(&uniq);
-            for (labels, count) in &c_classes {
+            a_out.copy_from_slice(uniq_slice);
+            for &(start, len, count) in classes_ref {
+                let labels = &pool[start as usize..(start + len) as usize];
                 let mut denom = 0.0_f64;
                 for &l in labels {
                     denom += a_in[l as usize];
                 }
                 if denom > 0.0 {
-                    let inv = *count / denom;
+                    let inv = count / denom;
                     for &l in labels {
                         let i = l as usize;
                         a_out[i] += a_in[i] * inv;
@@ -400,7 +508,7 @@ where
             }
             let mut ll = 0.0_f64;
             let mut total_c = 0.0_f64;
-            for (li, &u) in uniq.iter().enumerate() {
+            for (li, &u) in uniq_slice.iter().enumerate() {
                 if u > 0.0 {
                     let v = a[li];
                     if v <= 0.0 {
@@ -410,8 +518,9 @@ where
                     ll += u * v.ln();
                 }
             }
-            for (labels, count) in &c_classes {
-                total_c += *count;
+            for &(start, len, count) in classes_ref {
+                let labels = &pool[start as usize..(start + len) as usize];
+                total_c += count;
                 let mut denom = 0.0_f64;
                 for &l in labels {
                     denom += a[l as usize];
@@ -419,26 +528,26 @@ where
                 if denom <= 0.0 || !denom.is_finite() {
                     return None;
                 }
-                ll += *count * denom.ln();
+                ll += count * denom.ln();
             }
             Some(ll - total_c * sum_a.ln())
         };
 
-        total_evals += run_squarem_compact(k, work, step_comp, Some(ll_comp));
+        total_evals += run_squarem_compact(k, t0, t1, t2, tq, ts, step_comp, Some(ll_comp));
 
         if do_last_round {
-            for v in &mut work.t0[..k] {
+            for v in &mut t0[..k] {
                 if *v < MIN_OUTPUT_ALPHA_F64 {
                     *v = 0.0;
                 }
             }
-            work.t1[..k].fill(0.0);
-            step_comp(&work.t0[..k], &mut work.t1[..k]);
-            work.t0[..k].copy_from_slice(&work.t1[..k]);
+            t1[..k].fill(0.0);
+            step_comp(&t0[..k], &mut t1[..k]);
+            t0[..k].copy_from_slice(&t1[..k]);
         }
 
         for (li, &gf) in g_feats.iter().enumerate() {
-            emit(gf, work.t0[li]);
+            access(gf, Some(t0[li]));
         }
     }
 
@@ -448,9 +557,10 @@ where
 /// Solves a coupled USA-mode EM problem by decomposing the gene-interaction
 /// graph into independent connected components (packing each gene's S/U/A
 /// states adjacently as `[3*j, 3*j+1, 3*j+2]`) and running residual-guarded
-/// `f64` SQUAREM on each component independently.
+/// `f64` SQUAREM on each component independently using flat reusable CSR
+/// buffers (zero per-cell heap allocations after warm-up).
 #[allow(clippy::too_many_arguments)]
-fn solve_usa_components<FUnique, FEmit>(
+fn solve_usa_components<FAccess>(
     eqclasses: &IndexedEqList,
     cell_data: &[(u32, u32)],
     usa_offsets: (usize, usize),
@@ -458,12 +568,10 @@ fn solve_usa_components<FUnique, FEmit>(
     init_type: EmInitType,
     do_last_round: bool,
     work: &mut SquaremWork,
-    mut unique_count_of: FUnique,
-    mut emit: FEmit,
+    mut access: FAccess,
 ) -> u32
 where
-    FUnique: FnMut(u32) -> f64,
-    FEmit: FnMut(u32, f64),
+    FAccess: FnMut(u32, Option<f64>) -> f64,
 {
     let (u_off, a_off) = usa_offsets;
     let decode_usa = |label: u32| -> (u32, u32) {
@@ -484,101 +592,185 @@ where
         }
     };
 
-    let multi: Vec<(&[u32], u32)> = cell_data
-        .iter()
-        .filter_map(|&(eq_id, count)| {
-            if count == 0 {
-                return None;
+    let SquaremWork {
+        t0,
+        t1,
+        t2,
+        tq,
+        ts,
+        uniq,
+        feats: genes,
+        parent,
+        comp_id_of_root,
+        comp_of_feat: comp_of_gene,
+        comp_local_idx: comp_local_gene,
+        comp_feat_counts,
+        comp_feat_offsets,
+        comp_feats_flat,
+        cls_label_pool,
+        cls_raw,
+        comp_cls_counts,
+        comp_cls_offsets,
+        comp_cls_flat,
+    } = work;
+
+    // Collect multi-label classes into flat pool; pack `(gene_id, state)` once.
+    genes.clear();
+    cls_label_pool.clear();
+    cls_raw.clear();
+    for &(eq_id, count) in cell_data {
+        if count == 0 {
+            continue;
+        }
+        let labels = eqclasses.refs_for_eqc(eq_id);
+        if labels.len() > 1 {
+            let start = cls_label_pool.len() as u32;
+            for &l in labels {
+                let (g, st) = decode_usa(l);
+                genes.push(g);
+                cls_label_pool.push((g << 2) | st);
             }
-            let labels = eqclasses.refs_for_eqc(eq_id);
-            (labels.len() > 1).then_some((labels, count))
-        })
-        .collect();
-    if multi.is_empty() {
+            cls_raw.push((0, start, labels.len() as u32, count as f64));
+        }
+    }
+    if cls_raw.is_empty() {
         return 0;
     }
 
-    let mut genes: Vec<u32> = Vec::new();
-    for &(labels, _) in &multi {
-        for &l in labels {
-            genes.push(decode_usa(l).0);
-        }
-    }
     genes.sort_unstable();
     genes.dedup();
     let n_genes = genes.len();
 
-    let mut parent: Vec<u32> = (0..n_genes as u32).collect();
-    for &(labels, _) in &multi {
-        let first_g = genes.binary_search(&decode_usa(labels[0]).0).unwrap() as u32;
-        for &l in &labels[1..] {
-            let gi = genes.binary_search(&decode_usa(l).0).unwrap() as u32;
-            uf_union(&mut parent, first_g, gi);
+    // Union-find over 0..n_genes and rewrite pool entries to `(gi << 2) | st`
+    // in place so we never binary-search a second time.
+    parent.clear();
+    parent.extend(0..n_genes as u32);
+    for &(_, start, len, _) in cls_raw.iter() {
+        let s = start as usize;
+        let e = s + len as usize;
+        let p0 = cls_label_pool[s];
+        let first_g = genes.binary_search(&(p0 >> 2)).unwrap() as u32;
+        cls_label_pool[s] = (first_g << 2) | (p0 & 3);
+        for slot in &mut cls_label_pool[s + 1..e] {
+            let p = *slot;
+            let gi = genes.binary_search(&(p >> 2)).unwrap() as u32;
+            *slot = (gi << 2) | (p & 3);
+            uf_union(parent, first_g, gi);
         }
     }
 
-    let mut comp_id_of_root = vec![u32::MAX; n_genes];
-    let mut comp_of_gene = vec![0u32; n_genes];
-    let mut comp_local_gene = vec![0u32; n_genes];
-    let mut comp_genes: Vec<Vec<u32>> = Vec::new();
+    comp_id_of_root.clear();
+    comp_id_of_root.resize(n_genes, u32::MAX);
+    comp_of_gene.clear();
+    comp_of_gene.resize(n_genes, 0);
+    comp_local_gene.clear();
+    comp_local_gene.resize(n_genes, 0);
+    comp_feat_counts.clear();
+
     for i in 0..n_genes {
-        let root = uf_find(&mut parent, i as u32) as usize;
+        let root = uf_find(parent, i as u32) as usize;
         let cid = if comp_id_of_root[root] == u32::MAX {
-            let id = comp_genes.len() as u32;
+            let id = comp_feat_counts.len() as u32;
             comp_id_of_root[root] = id;
-            comp_genes.push(Vec::new());
+            comp_feat_counts.push(0);
             id
         } else {
             comp_id_of_root[root]
         };
         comp_of_gene[i] = cid;
-        comp_local_gene[i] = comp_genes[cid as usize].len() as u32;
-        comp_genes[cid as usize].push(genes[i]);
+        comp_local_gene[i] = comp_feat_counts[cid as usize];
+        comp_feat_counts[cid as usize] += 1;
     }
 
-    let n_comps = comp_genes.len();
-    let mut comp_classes: Vec<Vec<(Vec<u32>, f64)>> = vec![Vec::new(); n_comps];
-    for &(labels, count) in &multi {
-        let first_gi = genes.binary_search(&decode_usa(labels[0]).0).unwrap();
-        let cid = comp_of_gene[first_gi] as usize;
-        let local_labels: Vec<u32> = labels
-            .iter()
-            .map(|&l| {
-                let (g, st) = decode_usa(l);
-                let lg = comp_local_gene[genes.binary_search(&g).unwrap()];
-                3 * lg + st
-            })
-            .collect();
-        comp_classes[cid].push((local_labels, count as f64));
+    let n_comps = comp_feat_counts.len();
+    comp_feat_offsets.clear();
+    comp_feat_offsets.reserve(n_comps + 1);
+    let mut acc = 0u32;
+    for &c in comp_feat_counts.iter() {
+        comp_feat_offsets.push(acc);
+        acc += c;
+    }
+    comp_feat_offsets.push(acc);
+    comp_feats_flat.clear();
+    comp_feats_flat.resize(n_genes, 0);
+    for i in 0..n_genes {
+        let cid = comp_of_gene[i] as usize;
+        let pos = comp_feat_offsets[cid] + comp_local_gene[i];
+        comp_feats_flat[pos as usize] = genes[i];
+    }
+
+    // Rewrite pool entries to packed `(local_gene << 2) | state` so
+    // `eff_usa_packed` uses 1-cycle shifts instead of `% 3`.
+    comp_cls_counts.clear();
+    comp_cls_counts.resize(n_comps, 0);
+    for (cid_slot, start, len, _) in cls_raw.iter_mut() {
+        let s = *start as usize;
+        let e = s + *len as usize;
+        let cid = comp_of_gene[(cls_label_pool[s] >> 2) as usize];
+        *cid_slot = cid;
+        comp_cls_counts[cid as usize] += 1;
+        for slot in &mut cls_label_pool[s..e] {
+            let p = *slot;
+            let lg = comp_local_gene[(p >> 2) as usize];
+            *slot = (lg << 2) | (p & 3);
+        }
+    }
+
+    comp_cls_offsets.clear();
+    comp_cls_offsets.reserve(n_comps + 1);
+    let mut cls_acc = 0u32;
+    for &c in comp_cls_counts.iter() {
+        comp_cls_offsets.push(cls_acc);
+        cls_acc += c;
+    }
+    comp_cls_offsets.push(cls_acc);
+    comp_cls_flat.clear();
+    comp_cls_flat.resize(cls_raw.len(), (0, 0, 0.0));
+    comp_cls_counts.fill(0);
+    for &(cid, start, len, count) in cls_raw.iter() {
+        let c = cid as usize;
+        let pos = (comp_cls_offsets[c] + comp_cls_counts[c]) as usize;
+        comp_cls_counts[c] += 1;
+        comp_cls_flat[pos] = (start, len, count);
     }
 
     #[inline(always)]
-    fn eff_usa_compact(local_idx: u32, a: &[f64]) -> f64 {
-        let i = local_idx as usize;
-        let st = i % 3;
-        let base = i - st;
-        match st {
+    fn eff_usa_packed(packed: u32, a: &[f64]) -> (usize, f64) {
+        let st = (packed & 3) as usize;
+        let base = ((packed >> 2) as usize) * 3;
+        let eff = match st {
             0 => a[base] + a[base + 2],
             1 => a[base + 1] + a[base + 2],
             _ => a[base] + a[base + 1] + a[base + 2],
-        }
+        };
+        (base + st, eff)
     }
 
     let mut rng = rand::rng();
     let uni_prior = 1.0 / (num_alphas as f64);
     let mut total_evals = 0u32;
 
-    for (cid, g_list) in comp_genes.iter().enumerate() {
+    for cid in 0..n_comps {
+        let f_start = comp_feat_offsets[cid] as usize;
+        let f_end = comp_feat_offsets[cid + 1] as usize;
+        let g_list = &comp_feats_flat[f_start..f_end];
         let k = 3 * g_list.len();
-        work.resize(k);
-        let mut uniq = vec![0.0_f64; k];
+
+        if t0.len() < k {
+            t0.resize(k, 0.0);
+            t1.resize(k, 0.0);
+            t2.resize(k, 0.0);
+            tq.resize(k, 0.0);
+            ts.resize(k, 0.0);
+            uniq.resize(k, 0.0);
+        }
+
         for (lg, &g) in g_list.iter().enumerate() {
             for st in 0..3u32 {
                 let li = 3 * lg + st as usize;
-                let global_idx = encode_usa(g, st);
-                let u = unique_count_of(global_idx);
+                let u = access(encode_usa(g, st), None);
                 uniq[li] = u;
-                work.t0[li] = match init_type {
+                t0[li] = match init_type {
                     EmInitType::Uniform => uni_prior,
                     EmInitType::Informative => (u + 0.5) * 1e-3,
                     EmInitType::Random => rng.random::<f64>() + 1e-5,
@@ -586,41 +778,64 @@ where
             }
         }
 
-        let mut c_classes = std::mem::take(&mut comp_classes[cid]);
-        c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let c_start = comp_cls_offsets[cid] as usize;
+        let c_end = comp_cls_offsets[cid + 1] as usize;
+        let c_classes = &mut comp_cls_flat[c_start..c_end];
+        if c_classes.len() > 1 {
+            c_classes.sort_unstable_by(|a, b| {
+                let la = &cls_label_pool[a.0 as usize..(a.0 + a.1) as usize];
+                let lb = &cls_label_pool[b.0 as usize..(b.0 + b.1) as usize];
+                la.cmp(lb)
+            });
+        }
+
+        let uniq_slice = &uniq[..k];
+        let pool = cls_label_pool.as_slice();
+        let classes_ref = &*c_classes;
 
         let step_comp = |a_in: &[f64], a_out: &mut [f64]| {
-            a_out.copy_from_slice(&uniq);
-            for (labels, count) in &c_classes {
+            a_out.copy_from_slice(uniq_slice);
+            for &(start, len, count) in classes_ref {
+                let labels = &pool[start as usize..(start + len) as usize];
                 let mut denom = 0.0_f64;
-                for &l in labels {
-                    denom += eff_usa_compact(l, a_in);
+                for &p in labels {
+                    denom += eff_usa_packed(p, a_in).1;
                 }
                 if denom > 0.0 {
-                    let inv = *count / denom;
-                    for &l in labels {
-                        a_out[l as usize] += eff_usa_compact(l, a_in) * inv;
+                    let inv = count / denom;
+                    for &p in labels {
+                        let (idx, eff) = eff_usa_packed(p, a_in);
+                        a_out[idx] += eff * inv;
                     }
                 }
             }
         };
 
-        total_evals += run_squarem_compact(k, work, step_comp, None::<fn(&[f64]) -> Option<f64>>);
+        total_evals += run_squarem_compact(
+            k,
+            t0,
+            t1,
+            t2,
+            tq,
+            ts,
+            step_comp,
+            None::<fn(&[f64]) -> Option<f64>>,
+        );
 
         if do_last_round {
-            for v in &mut work.t0[..k] {
+            for v in &mut t0[..k] {
                 if *v < MIN_OUTPUT_ALPHA_F64 {
                     *v = 0.0;
                 }
             }
-            work.t1[..k].fill(0.0);
-            step_comp(&work.t0[..k], &mut work.t1[..k]);
-            work.t0[..k].copy_from_slice(&work.t1[..k]);
+            t1[..k].fill(0.0);
+            step_comp(&t0[..k], &mut t1[..k]);
+            t0[..k].copy_from_slice(&t1[..k]);
         }
 
         for (lg, &g) in g_list.iter().enumerate() {
             for st in 0..3u32 {
-                emit(encode_usa(g, st), work.t0[3 * lg + st as usize]);
+                access(encode_usa(g, st), Some(t0[3 * lg + st as usize]));
             }
         }
     }
@@ -1015,44 +1230,23 @@ fn em_optimize_subset_impl(
         return alphas_out;
     }
 
-    if !support_is_prepared {
-        scratch.prepare_support(eqclasses, cell_data, num_alphas, usa_offsets);
-    }
-
-    // Collect exact f64 singleton counts for features that also appear in
-    // multi-label classes, then solve each connected component independently
-    // in L1-resident compact f64 slices.
-    let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
-        HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
-    for &(i, count) in cell_data {
-        if count == 0 {
-            continue;
-        }
-        let labels = eqclasses.refs_for_eqc(i);
-        if labels.len() == 1 {
-            *uniq_f64.entry(labels[0]).or_insert(0.0) += count as f64;
-        }
-    }
-
+    let _ = support_is_prepared;
     let squarem = &mut scratch.squarem;
+    let access = |idx: u32, val_opt: Option<f64>| match val_opt {
+        None => alphas_out[idx as usize] as f64,
+        Some(val) => {
+            alphas_out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                0.0_f32
+            } else {
+                val as f32
+            };
+            0.0
+        }
+    };
     match usa_offsets {
         Some(otup) => {
             solve_usa_components(
-                eqclasses,
-                cell_data,
-                otup,
-                num_alphas,
-                init_type,
-                true,
-                squarem,
-                |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-                |idx, val| {
-                    alphas_out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
-                        0.0_f32
-                    } else {
-                        val as f32
-                    };
-                },
+                eqclasses, cell_data, otup, num_alphas, init_type, true, squarem, access,
             );
         }
         None => {
@@ -1064,23 +1258,8 @@ fn em_optimize_subset_impl(
                 init_type,
                 true,
                 squarem,
-                |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-                |idx, val| {
-                    alphas_out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
-                        0.0_f32
-                    } else {
-                        val as f32
-                    };
-                },
+                access,
             );
-        }
-    }
-
-    // Threshold any singleton-only entries below MIN_OUTPUT_ALPHA (e.g. 0.0).
-    for &idx in &scratch.support {
-        let a = &mut alphas_out[idx as usize];
-        if (*a as f64) < MIN_OUTPUT_ALPHA_F64 {
-            *a = 0.0_f32;
         }
     }
 
@@ -1194,18 +1373,14 @@ pub fn em_optimize<P: EqClassPayload>(
     _log: &slog::Logger,
 ) -> Vec<f32> {
     let mut out: Vec<f32> = vec![0.0; num_alphas];
-    let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
-        HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
     let mut needs_em = false;
 
     for (labels, payload) in eqclasses {
         let count = payload.count();
         if labels.len() == 1 {
-            let idx = *labels.first().expect("can't extract labels");
-            let v = uniq_f64.entry(idx).or_insert(0.0);
-            *v += count as f64;
-            out[idx as usize] = *v as f32;
-            unique_evidence[idx as usize] = true;
+            let idx = *labels.first().expect("can't extract labels") as usize;
+            out[idx] += count as f32;
+            unique_evidence[idx] = true;
         } else {
             needs_em = true;
             for &idx in labels {
@@ -1215,13 +1390,6 @@ pub fn em_optimize<P: EqClassPayload>(
     }
 
     if only_unique || !needs_em {
-        if !only_unique {
-            for (&idx, &v) in &uniq_f64 {
-                if v < MIN_OUTPUT_ALPHA_F64 {
-                    out[idx as usize] = 0.0_f32;
-                }
-            }
-        }
         return out;
     }
 
@@ -1234,21 +1402,19 @@ pub fn em_optimize<P: EqClassPayload>(
         init_type,
         false,
         &mut work,
-        |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-        |idx, val| {
-            out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
-                0.0_f32
-            } else {
-                val as f32
-            };
+        |idx, val_opt| match val_opt {
+            None => out[idx as usize] as f64,
+            Some(val) => {
+                out[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                    0.0_f32
+                } else {
+                    val as f32
+                };
+                0.0
+            }
         },
     );
 
-    for (&idx, &v) in &uniq_f64 {
-        if v < MIN_OUTPUT_ALPHA_F64 && (out[idx as usize] as f64) < MIN_OUTPUT_ALPHA_F64 {
-            out[idx as usize] = 0.0_f32;
-        }
-    }
     out
 }
 
@@ -1331,14 +1497,9 @@ impl SparseCellCounts {
         self.reset(num_alphas);
 
         let mut needs_em = false;
-        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
-            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
         for (labels, payload) in eqclasses {
             if let [index] = labels[..] {
-                let v = uniq_f64.entry(index).or_insert(0.0);
-                *v += payload.count() as f64;
-                self.mark(index as usize);
-                self.values[index as usize] = *v as f32;
+                self.add(index as usize, payload.count() as f32);
             } else {
                 needs_em = true;
                 for &index in labels {
@@ -1348,12 +1509,6 @@ impl SparseCellCounts {
         }
 
         if !needs_em {
-            for &index in &self.support {
-                let i = index as usize;
-                if (self.values[i] as f64) < MIN_OUTPUT_ALPHA_F64 {
-                    self.values[i] = 0.0_f32;
-                }
-            }
             return;
         }
 
@@ -1369,22 +1524,18 @@ impl SparseCellCounts {
             init_type,
             false,
             squarem,
-            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-            |idx, val| {
-                values[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
-                    0.0_f32
-                } else {
-                    val as f32
-                };
+            |idx, val_opt| match val_opt {
+                None => values[idx as usize] as f64,
+                Some(val) => {
+                    values[idx as usize] = if val < MIN_OUTPUT_ALPHA_F64 {
+                        0.0_f32
+                    } else {
+                        val as f32
+                    };
+                    0.0
+                }
             },
         );
-
-        for &index in &self.support {
-            let i = index as usize;
-            if (self.values[i] as f64) < MIN_OUTPUT_ALPHA_F64 {
-                self.values[i] = 0.0_f32;
-            }
-        }
     }
 
     /// Writes this cell's nonzero counts to `ind`/`vals` in increasing
@@ -1888,11 +2039,10 @@ pub fn em_optimize_long_read<P: EqClassPayload>(
 
     for (cid, g_feats) in comp_feats.iter().enumerate() {
         let k = g_feats.len();
-        work.resize(k);
-        let mut uniq = vec![0.0_f64; k];
+        work.resize_vectors(k);
         for (li, &gf) in g_feats.iter().enumerate() {
             let u = uniq_f64.get(&gf).copied().unwrap_or(0.0);
-            uniq[li] = u;
+            work.uniq[li] = u;
             work.t0[li] = match init_type {
                 EmInitType::Uniform => uni_prior,
                 EmInitType::Informative => (u + 0.5) * 1e-3,
@@ -1903,11 +2053,16 @@ pub fn em_optimize_long_read<P: EqClassPayload>(
         let mut c_classes = std::mem::take(&mut comp_classes[cid]);
         c_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
+        let uniq_slice = &work.uniq[..k];
         run_squarem_compact(
             k,
-            &mut work,
+            &mut work.t0,
+            &mut work.t1,
+            &mut work.t2,
+            &mut work.tq,
+            &mut work.ts,
             |a_in, a_out| {
-                a_out.copy_from_slice(&uniq);
+                a_out.copy_from_slice(uniq_slice);
                 for (labels, count, avg_probs) in &c_classes {
                     let mut denom = 0.0_f64;
                     for (&l, &w) in labels.iter().zip(avg_probs.iter()) {
@@ -1935,7 +2090,7 @@ pub fn em_optimize_long_read<P: EqClassPayload>(
                 }
                 let mut ll = 0.0_f64;
                 let mut total_c = 0.0_f64;
-                for (li, &u) in uniq.iter().enumerate() {
+                for (li, &u) in uniq_slice.iter().enumerate() {
                     if u > 0.0 {
                         let v = a[li];
                         if v <= 0.0 {
@@ -2484,11 +2639,8 @@ mod tests {
         let (legacy, legacy_iters) = legacy_plain_f32_em(&eqc, num_alphas);
 
         let mut sq = vec![0.0_f64; num_alphas];
-        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
-            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
         for (labels, payload) in &eqc {
             if labels.len() == 1 {
-                *uniq_f64.entry(labels[0]).or_insert(0.0) += payload.count() as f64;
                 sq[labels[0] as usize] += payload.count() as f64;
             }
         }
@@ -2500,8 +2652,13 @@ mod tests {
             EmInitType::Uniform,
             false,
             &mut work,
-            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-            |idx, val| sq[idx as usize] = val,
+            |idx, val_opt| match val_opt {
+                None => sq[idx as usize],
+                Some(val) => {
+                    sq[idx as usize] = val;
+                    0.0
+                }
+            },
         );
 
         let l1_legacy: f64 = legacy.iter().zip(&oracle).map(|(a, b)| (a - b).abs()).sum();
@@ -2534,12 +2691,9 @@ mod tests {
         let num_alphas = 9;
 
         let mut a = vec![0.0_f64; num_alphas];
-        let mut uniq_f64: HashMap<u32, f64, ahash::RandomState> =
-            HashMap::with_hasher(ahash::RandomState::with_seeds(2, 7, 1, 8));
         for &(eq_id, count) in &cell_data {
             let labels = eqclasses.refs_for_eqc(eq_id);
             if labels.len() == 1 {
-                *uniq_f64.entry(labels[0]).or_insert(0.0) += count as f64;
                 a[labels[0] as usize] += count as f64;
             }
         }
@@ -2552,8 +2706,13 @@ mod tests {
             EmInitType::Uniform,
             false,
             &mut work,
-            |idx| uniq_f64.get(&idx).copied().unwrap_or(0.0),
-            |idx, val| a[idx as usize] = val,
+            |idx, val_opt| match val_opt {
+                None => a[idx as usize],
+                Some(val) => {
+                    a[idx as usize] = val;
+                    0.0
+                }
+            },
         );
 
         // Verify fixed-point residual and mass conservation.

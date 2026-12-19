@@ -77,7 +77,7 @@ fn one_edit_edge_direction(x_count: u32, y_count: u32) -> PugEdgeType {
 /// bidirected edges) where each node consists of an (equivalence
 /// class, UMI ID) pair.  Note, crucially, that the UMI ID is simply
 /// the rank of the UMI in the list of all distinct UMIs for this
-#[inline]
+#[inline(always)]
 fn add_pug_edge(
     graph: &mut DiGraphMap<(u32, u32), ()>,
     u_node: (u32, u32),
@@ -105,7 +105,7 @@ fn add_pug_edge(
 }
 
 type UmiIndexMap = HashMap<u64, u32, ahash::RandomState>;
-type LazyUmiIndexSlot = Option<Option<UmiIndexMap>>;
+type LazyUmiIndexCache = HashMap<u32, Option<UmiIndexMap>, ahash::RandomState>;
 
 /// Lazily build and cache a `umi -> index` hash map for `eqid`.
 ///
@@ -113,26 +113,25 @@ type LazyUmiIndexSlot = Option<Option<UmiIndexMap>>;
 /// `EqMap`s constructed by `init_from_chunk*`, but keeps the caller 100% sound
 /// on synthetic inputs by falling back to brute-force comparison).
 fn get_or_build_umi_map<'a>(
-    ec_maps: &'a mut [LazyUmiIndexSlot],
-    eqid: usize,
+    ec_maps: &'a mut LazyUmiIndexCache,
+    eqid: u32,
     umis: &[(u64, u32)],
 ) -> Option<&'a UmiIndexMap> {
-    let slot = &mut ec_maps[eqid];
-    if slot.is_none() {
-        let mut map = HashMap::with_capacity_and_hasher(
-            umis.len(),
-            ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64),
-        );
-        let mut all_unique = true;
-        for (i, &(u, _)) in umis.iter().enumerate() {
-            if map.insert(u, i as u32).is_some() {
-                all_unique = false;
-                break;
+    ec_maps
+        .entry(eqid)
+        .or_insert_with(|| {
+            let mut map = HashMap::with_capacity_and_hasher(
+                umis.len(),
+                ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64),
+            );
+            for (i, &(u, _)) in umis.iter().enumerate() {
+                if map.insert(u, i as u32).is_some() {
+                    return None;
+                }
             }
-        }
-        *slot = Some(if all_unique { Some(map) } else { None });
-    }
-    slot.as_ref().and_then(|inner| inner.as_ref())
+            Some(map)
+        })
+        .as_ref()
 }
 
 /// equivalence class.  There is a directed edge between any pair of
@@ -180,25 +179,42 @@ pub fn extract_graph(
     let mut hset = vec![0u8; num_eqs];
     let mut idxvec: SmallVec<[u32; 128]> = SmallVec::new();
 
-    // Insert all nodes up front and compute the tight active 2-bit UMI width
-    // (`probe_len <= 32`) from the bitwise OR of all UMIs in this cell. No two
-    // UMIs in `eqmap` can differ at any position >= `probe_len`.
-    let mut umi_or = 0u64;
+    // Insert all nodes up front and track the maximum EC size. Only compute
+    // the tight active UMI bit-width if any EC is large enough to benefit from
+    // O(3L) hash probing, so typical cells allocate zero hash-cache memory.
+    let mut max_ec_len: usize = 0;
     for eqid in 0..num_eqs {
         let u1 = &eqmap.eqc_info[eqid].umis;
-        for (xi, &(umi, _)) in u1.iter().enumerate() {
-            umi_or |= umi;
+        max_ec_len = max_ec_len.max(u1.len());
+        for xi in 0..u1.len() {
             graph.add_node((eqid as u32, xi as u32));
         }
     }
-    let probe_len: usize = if umi_or == 0 {
-        0
+    let probe_len: usize = if !pug_exact_umi && max_ec_len > 128 {
+        let mut umi_or = 0u64;
+        for eq in &eqmap.eqc_info {
+            for &(umi, _) in &eq.umis {
+                umi_or |= umi;
+            }
+        }
+        if umi_or == 0 {
+            0
+        } else {
+            ((64 - umi_or.leading_zeros()) as usize).div_ceil(2)
+        }
     } else {
-        ((64 - umi_or.leading_zeros()) as usize).div_ceil(2)
+        0
     };
     // Crossover above which O(3L) hash probing beats brute-force popcount scans.
-    let hash_thresh: usize = (6 * probe_len).max(32);
-    let mut ec_maps: Vec<LazyUmiIndexSlot> = vec![None; num_eqs];
+    let hash_thresh: usize = (18 * probe_len).max(128);
+    let can_hash = if pug_exact_umi {
+        max_ec_len > 8
+    } else {
+        max_ec_len > hash_thresh
+    };
+    // Zero-allocation sparse cache (allocated only if an EC triggers hashing).
+    let mut ec_maps: LazyUmiIndexCache =
+        HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64));
 
     // for every equivalence class in this cell
     for eqid in 0..num_eqs {
@@ -216,7 +232,7 @@ pub fn extract_graph(
             // In `EqMap` built from chunks, UMIs within an EC are deduplicated,
             // so a unique hash map implies zero within-EC exact-match edges.
             let handled = if u1.len() > 16 {
-                get_or_build_umi_map(&mut ec_maps, eqid, u1).is_some()
+                get_or_build_umi_map(&mut ec_maps, eqid as u32, u1).is_some()
             } else {
                 false
             };
@@ -236,7 +252,7 @@ pub fn extract_graph(
                 }
             }
         } else if u1.len() > hash_thresh
-            && let Some(map) = get_or_build_umi_map(&mut ec_maps, eqid, u1)
+            && let Some(map) = get_or_build_umi_map(&mut ec_maps, eqid as u32, u1)
         {
             for (xi, &(umi, cnt)) in u1.iter().enumerate() {
                 for pos in 0..probe_len {
@@ -312,11 +328,12 @@ pub fn extract_graph(
                     continue;
                 }
 
-                let use_hash = if pug_exact_umi {
-                    u1.len().saturating_mul(u2.len()) > 64
-                } else {
-                    u1.len().max(u2.len()) > hash_thresh
-                };
+                let use_hash = can_hash
+                    && if pug_exact_umi {
+                        u1.len().saturating_mul(u2.len()) > 64
+                    } else {
+                        u1.len().max(u2.len()) > hash_thresh
+                    };
 
                 let mut handled_by_hash = false;
                 if use_hash {
@@ -325,9 +342,7 @@ pub fn extract_graph(
                     } else {
                         (*eq2id, u2, eqid as u32, u1, true)
                     };
-                    if let Some(big_map) =
-                        get_or_build_umi_map(&mut ec_maps, big_eq as usize, big_u)
-                    {
+                    if let Some(big_map) = get_or_build_umi_map(&mut ec_maps, big_eq, big_u) {
                         handled_by_hash = true;
                         for (si, &(umi, scnt)) in small_u.iter().enumerate() {
                             // 0-edit exact match
@@ -2680,7 +2695,7 @@ mod extract_graph_tests {
         // Test short, medium, and long UMI bit-widths, including ECs both below
         // and well above the hash-probing crossover threshold.
         for &(umi_len, n_large, n_small) in
-            &[(4u32, 120usize, 15usize), (10, 220, 25), (16, 200, 10)]
+            &[(4u32, 180usize, 15usize), (10, 260, 25), (16, 340, 10)]
         {
             let mask = (1u64 << (2 * umi_len)) - 1;
             // Generate UMIs with clustered 1-edit neighbors so edges are dense.
@@ -2742,7 +2757,7 @@ mod extract_graph_tests {
         let eqmap = build_synthetic_eqmap(
             2,
             &[
-                (&[0], vec![(0, 3); 80]),
+                (&[0], vec![(0, 3); 160]),
                 (&[0, 1], vec![(0, 1), (0, 5), (1, 2)]),
             ],
         );
