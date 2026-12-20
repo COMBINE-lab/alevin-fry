@@ -6,6 +6,56 @@ Changelog for alevin-fry
 > releases 0.10.0 through 0.17.0 are not recorded here. See the git history and
 > the GitHub releases page for that range.
 
+## [0.20.0](https://github.com/COMBINE-lab/alevin-fry/compare/v0.19.0...v0.20.0) (2026-12-20)
+
+### Features
+
+* **Post-quantification ambient-aware cell caller (`call-cells`)**: new
+  deterministic, zero-RNG `alevin-fry call-cells` subcommand combining
+  scale-invariant Zipf-critical log-rank inflection, dual-reference Poissonized
+  Bhattacharyya/Hellinger ambient-soup plateau pruning, and EmptyDrops-style
+  conditioned Multinomial BH-FDR sub-knee rescue (with automatic USA S+U+A
+  collapsing and optional `--write-filtered-mtx`)
+  ([#220](https://github.com/COMBINE-lab/alevin-fry/pull/220)).
+* **Whitelist-free shared-molecule barcode deconvolution**: added opt-in
+  `--cell-bc-correction molecule-lbf` to `generate-permit-list` using shared
+  `(target, UMI)` log Bayes factor deconvolution with a Bloom prefilter,
+  atomic target tracking, and merge diagnostics
+  ([#219](https://github.com/COMBINE-lab/alevin-fry/pull/219)).
+* **Opt-in short-UMI anisotropic cavity saturation inversion**: added
+  `--umi-saturation-correction <off|auto|on>` (default `off`) to `quant` for
+  short-UMI chemistries, using heterogeneous word-probability bins, exact
+  early-stopping Panjer recursion, zero-hash USA sweeps, and a 0.1% deadzone
+  ([#217](https://github.com/COMBINE-lab/alevin-fry/pull/217)).
+
+### Performance
+
+* **Component-decomposed monotone `f64` SQUAREM EM and adaptive `O(3L)` PUG
+  hashing**: upgraded EM solvers across `quant` and `infer` to
+  component-decomposed monotone `f64` SQUAREM-3, added adaptive `O(3L)`
+  hash-probing for `extract_graph` on large equivalence classes, and eliminated
+  per-cell allocations in component EM and PUG hash caches
+  ([#216](https://github.com/COMBINE-lab/alevin-fry/pull/216)).
+* **Workspace buffer reuse in `infer`**: retained a single per-worker dense
+  buffer and sparse support reset across cells on component SQUAREM EM,
+  adapting [#211](https://github.com/COMBINE-lab/alevin-fry/pull/211)
+  ([#218](https://github.com/COMBINE-lab/alevin-fry/pull/218), co-authored by
+  Dylan Costo).
+
+### Release Infrastructure
+
+* Updated `dist-workspace.toml` Apple Silicon runner from retired `macos-14`
+  to `macos-15`.
+
+### Acknowledgements
+
+* Component-decomposed SQUAREM EM, adaptive `O(3L)` PUG hashing, anisotropic
+  short-UMI cavity saturation inversion, whitelist-free shared-molecule LBF
+  barcode deconvolution, and Zipf-critical + Poissonized Bhattacharyya
+  ambient-aware cell calling were adapted from
+  [VERNIER](https://github.com/openevidence/vernier) (Alexander Tarashansky,
+  OpenEvidence).
+
 ## [0.19.0](https://github.com/COMBINE-lab/alevin-fry/compare/v0.18.3...v0.19.0) (2026-10-25)
 
 ### Upgrading
