@@ -216,6 +216,8 @@ pub enum BarcodeResolution {
         confidence: Confidence,
         pseudocount: u64,
     },
+    /// Whitelist-free shared-`(target, UMI)` Log-Bayes-Factor deconvolution.
+    MoleculeLbf,
 }
 
 /// Complete, resolved correction policy.
@@ -457,7 +459,7 @@ where
         }
 
         let BarcodeResolution::Frequency { confidence, .. } = self.spec.resolution else {
-            unreachable!("Unique correction returned through its allocation-free path")
+            unreachable!("Unique/MoleculeLbf correction does not use frequency resolution")
         };
         let total = targets.iter().map(|(_, weight)| *weight).sum();
         // Use the greatest target as the deterministic final tie-break,
@@ -647,7 +649,7 @@ where
 
     fn pseudocount(&self) -> u64 {
         match self.spec.resolution {
-            BarcodeResolution::Unique => 0,
+            BarcodeResolution::Unique | BarcodeResolution::MoleculeLbf => 0,
             BarcodeResolution::Frequency { pseudocount, .. } => pseudocount,
         }
     }
@@ -733,6 +735,20 @@ fn validate_barcode(barcode: u64, barcode_len: u8) -> anyhow::Result<()> {
         bail!("packed barcode {barcode} does not fit declared length {barcode_len}");
     }
     Ok(())
+}
+
+/// Enumerate candidate parent barcodes that could generate `observed` under
+/// `neighborhood` (substitutions, plus inverse shifts when enabled).
+pub(crate) fn for_each_candidate_parent(
+    observed: u64,
+    barcode_len: u8,
+    neighborhood: BarcodeNeighborhood,
+    mut visit: impl FnMut(u64),
+) {
+    for_each_substitution(observed, barcode_len, &mut visit);
+    if neighborhood == BarcodeNeighborhood::SubstitutionOrShiftOne {
+        for_each_inverse_shift_candidate(observed, barcode_len, visit);
+    }
 }
 
 fn for_each_neighbor(

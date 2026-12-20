@@ -54,6 +54,10 @@ use crate::molecules::{
     CellMolecules, FeatureLabeler, MOLECULE_TABLE_NAME, MoleculeBatch, MoleculeTableWriter,
 };
 use crate::prog_opts::QuantOpts;
+use crate::umi_saturation::{
+    AUTO_PRESSURE_THRESH, AUTO_SHORT_UMI_LEN, CavityInverter, UmiCollapseModel, UmiSaturationMode,
+    UmiSaturationSummary, calibrate_from_rad_file,
+};
 
 /// Shared closure that extracts a sample index from a record.
 type SampleIdxExtractor<R> = Arc<dyn Fn(&R) -> usize + Send + Sync>;
@@ -617,6 +621,14 @@ struct WorkerSharedState<R: MappedRecord> {
     sample_idx_extractor: Option<SampleIdxExtractor<R>>,
     /// The molecule table, with `--dump-molecules`.
     molecule_out: Option<Arc<MoleculeTableWriter>>,
+    /// Fitted UMI saturation cavity inverter, if active.
+    umi_inverter: Option<Arc<CavityInverter>>,
+    /// Total count of cell-gene entries clamped at the saturation ceiling.
+    oversaturated_entries: Arc<AtomicU64>,
+    /// Total count of cell-gene entries adjusted by > 0.01%.
+    adjusted_entries: Arc<AtomicU64>,
+    /// Maximum per-entry scale factor observed across workers (`f64::to_bits`).
+    max_scale_bits: Arc<AtomicU64>,
 }
 
 /// Default threshold (in number of records) below which a cell uses the fast
@@ -903,6 +915,9 @@ where
     let mut probe_batch = MatrixBatch::default();
     let mut same_gene_reads = 0u64;
     let mut same_gene_scratch = Vec::<(u32, u32)>::new();
+    let mut local_oversaturated = 0u64;
+    let mut local_adjusted = 0u64;
+    let mut local_max_scale = 1.0f64;
 
     // the variable we will use to bind the *cell-specific* gene-level
     // equivalence class table.
@@ -1480,6 +1495,21 @@ where
                     .lock()
                     .unwrap()
                     .push(cell_num as u64);
+            } else if let Some(inverter) = &shared.umi_inverter {
+                let usa_gene_count = if config.usa_mode {
+                    Some(config.gene_rows / 3)
+                } else {
+                    None
+                };
+                let (new_sum, new_max, n_over, n_adj, cell_max_scale) = inverter
+                    .apply_to_cell_counts(&expressed_ind, &mut expressed_vec, usa_gene_count);
+                sum_umi = new_sum;
+                max_umi = new_max;
+                local_oversaturated += n_over;
+                local_adjusted += n_adj;
+                if cell_max_scale > local_max_scale {
+                    local_max_scale = cell_max_scale;
+                }
             }
 
             let num_mapped = nrec;
@@ -1677,6 +1707,30 @@ where
         probe
             .same_gene_reads
             .fetch_add(same_gene_reads, Ordering::Relaxed);
+    }
+    if local_oversaturated > 0 {
+        shared
+            .oversaturated_entries
+            .fetch_add(local_oversaturated, Ordering::Relaxed);
+    }
+    if local_adjusted > 0 {
+        shared
+            .adjusted_entries
+            .fetch_add(local_adjusted, Ordering::Relaxed);
+    }
+    if local_max_scale > 1.0 {
+        let mut cur = shared.max_scale_bits.load(Ordering::Relaxed);
+        while local_max_scale > f64::from_bits(cur) {
+            match shared.max_scale_bits.compare_exchange_weak(
+                cur,
+                local_max_scale.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
     match output_error {
         Some(error) => Err(error),
@@ -1986,6 +2040,7 @@ where
     let resolution = quant_opts.resolution;
     let pug_exact_umi = quant_opts.pug_exact_umi;
     let crlike_umi_edit = quant_opts.crlike_umi_edit;
+    let umi_saturation_mode = quant_opts.umi_saturation_mode;
     let mut sa_model = quant_opts.sa_model;
     // When the cr-like UMI correction is on, DISABLE the tiny-cell fast path by
     // forcing the threshold to 0, so every cell is resolved by the cr-like resolver
@@ -2327,6 +2382,199 @@ where
     // The chunk readers decompress transparently so consumers see uncompressed
     // records; `ParallelChunkReader::new` alone assumes None, so set it here.
     let chunk_codec = libradicl::codec::chunk_codec_from_tag_map(&file_tag_map)?;
+
+    // Optional short-UMI anisotropic cavity saturation calibration.
+    // Performs a fast pre-scan over the first ~256 cells (up to 50k molecules)
+    // of `map.collated.rad` before launching the worker threads.
+    let collapse_model = match resolution {
+        ResolutionStrategy::Trivial => UmiCollapseModel::ExactOnly,
+        ResolutionStrategy::CellRangerLike | ResolutionStrategy::CellRangerLikeEm => {
+            if crlike_umi_edit >= 1 {
+                UmiCollapseModel::CellRangerEdit1
+            } else {
+                UmiCollapseModel::ExactOnly
+            }
+        }
+        ResolutionStrategy::Parsimony
+        | ResolutionStrategy::ParsimonyEm
+        | ResolutionStrategy::ParsimonyGene
+        | ResolutionStrategy::ParsimonyGeneEm => {
+            if pug_exact_umi {
+                UmiCollapseModel::ExactOnly
+            } else {
+                UmiCollapseModel::ParsimonyEdit1
+            }
+        }
+    };
+    let oversaturated_entries = Arc::new(AtomicU64::new(0));
+    let adjusted_entries = Arc::new(AtomicU64::new(0));
+    let max_scale_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+    let (umi_inverter, mut umi_sat_summary): (
+        Option<Arc<CavityInverter>>,
+        Option<UmiSaturationSummary>,
+    ) = if umi_saturation_mode == UmiSaturationMode::Off {
+        (None, None)
+    } else {
+        let role_ulen = prelude.read_tags.tags.iter().find_map(|td| match td.role {
+            libradicl::rad_types::TagRole::Umi { len } if len > 0 => Some(len as u16),
+            _ => None,
+        });
+        let parsed_ulen: Option<usize> = match role_ulen {
+            Some(b) => {
+                anyhow::ensure!(
+                    (1..=32).contains(&b),
+                    "UMI role length ({b}) is outside the supported 1..=32 base range for UMI saturation correction"
+                );
+                Some(b as usize)
+            }
+            None => match file_tag_map.get("ulen") {
+                Some(v) => {
+                    let b: u16 = v.try_into()?;
+                    anyhow::ensure!(
+                        (1..=32).contains(&b),
+                        "ulen ({b}) is outside the supported 1..=32 base range for UMI saturation correction"
+                    );
+                    Some(b as usize)
+                }
+                None => {
+                    if umi_saturation_mode == UmiSaturationMode::On {
+                        anyhow::bail!(
+                            "--umi-saturation-correction on requires either a UMI tag role or the `ulen` file-level tag in the collated RAD file"
+                        );
+                    }
+                    warn!(
+                        log,
+                        "--umi-saturation-correction auto: `ulen` file-level tag is absent; skipping saturation correction"
+                    );
+                    None
+                }
+            },
+        };
+        if let Some(sat_umi_len) = parsed_ulen {
+            let rad_path = parent.join("map.collated.rad");
+            if rad_path.exists() {
+                let calib = calibrate_from_rad_file::<B, R>(
+                    &rad_path,
+                    chunk_codec,
+                    &tid_to_gid,
+                    usa_mode,
+                    sat_umi_len,
+                )?;
+                let (m_eff, k_nb, _) = calib.anisotropic_params();
+                let pressure = if m_eff > 0.0 {
+                    let factor = match collapse_model {
+                        UmiCollapseModel::ExactOnly => 1.0,
+                        _ => k_nb.max(1.0),
+                    };
+                    (calib.max_gene_u as f64) * factor / m_eff
+                } else {
+                    0.0
+                };
+                let should_activate = match umi_saturation_mode {
+                    UmiSaturationMode::On => true,
+                    UmiSaturationMode::Auto => {
+                        sat_umi_len <= AUTO_SHORT_UMI_LEN || pressure > AUTO_PRESSURE_THRESH
+                    }
+                    UmiSaturationMode::Off => false,
+                };
+                if should_activate {
+                    if let Some(inv) = CavityInverter::fit(&calib, collapse_model) {
+                        info!(
+                            log,
+                            "UMI saturation correction active (mode={}, model={:?}, L={}, M_eff={:.1}, k_nb={:.2}, u_peak={:.1}, n_peak={:.1}, calib={} cells / {} molecules)",
+                            umi_saturation_mode,
+                            collapse_model,
+                            sat_umi_len,
+                            inv.m_eff,
+                            inv.k_nb,
+                            inv.u_peak,
+                            inv.n_peak,
+                            calib.cells_sampled,
+                            calib.molecules_sampled
+                        );
+                        let summary = UmiSaturationSummary {
+                            mode: umi_saturation_mode,
+                            active: true,
+                            model: Some(collapse_model),
+                            umi_len: sat_umi_len,
+                            cells_sampled: calib.cells_sampled,
+                            molecules_sampled: calib.molecules_sampled,
+                            m_eff: Some(inv.m_eff),
+                            k_nb: Some(inv.k_nb),
+                            u_peak: Some(inv.u_peak),
+                            n_peak: Some(inv.n_peak),
+                            n_entries_adjusted: 0,
+                            max_scale_factor: 1.0,
+                            n_oversaturated_entries: 0,
+                        };
+                        (Some(Arc::new(inv)), Some(summary))
+                    } else {
+                        warn!(
+                            log,
+                            "UMI saturation calibration yielded insufficient signal ({} cells, {} molecules); skipping saturation correction",
+                            calib.cells_sampled,
+                            calib.molecules_sampled
+                        );
+                        (
+                            None,
+                            Some(UmiSaturationSummary {
+                                mode: umi_saturation_mode,
+                                active: false,
+                                model: Some(collapse_model),
+                                umi_len: sat_umi_len,
+                                cells_sampled: calib.cells_sampled,
+                                molecules_sampled: calib.molecules_sampled,
+                                m_eff: Some(m_eff),
+                                k_nb: Some(k_nb),
+                                u_peak: None,
+                                n_peak: None,
+                                n_entries_adjusted: 0,
+                                max_scale_factor: 1.0,
+                                n_oversaturated_entries: 0,
+                            }),
+                        )
+                    }
+                } else {
+                    info!(
+                        log,
+                        "UMI saturation correction auto: not engaged (L={}, M_eff={:.1}, max_gene_u={}, pressure={:.2e})",
+                        sat_umi_len,
+                        m_eff,
+                        calib.max_gene_u,
+                        pressure
+                    );
+                    (
+                        None,
+                        Some(UmiSaturationSummary {
+                            mode: umi_saturation_mode,
+                            active: false,
+                            model: Some(collapse_model),
+                            umi_len: sat_umi_len,
+                            cells_sampled: calib.cells_sampled,
+                            molecules_sampled: calib.molecules_sampled,
+                            m_eff: Some(m_eff),
+                            k_nb: Some(k_nb),
+                            u_peak: None,
+                            n_peak: None,
+                            n_entries_adjusted: 0,
+                            max_scale_factor: 1.0,
+                            n_oversaturated_entries: 0,
+                        }),
+                    )
+                }
+            } else {
+                warn!(
+                    log,
+                    "UMI saturation correction requested, but {} is not a seekable collated RAD file on disk; skipping calibration",
+                    rad_path.display()
+                );
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    };
+
     let mut chunk_reader = libradicl::readers::ParallelChunkReader::<R>::new(
         &prelude,
         std::num::NonZeroUsize::new(n_workers).unwrap(),
@@ -2592,6 +2840,10 @@ where
             sample_names: sample_names.clone(),
             sample_idx_extractor: sample_bc_extractor.clone(),
             molecule_out: molecule_out.clone(),
+            umi_inverter: umi_inverter.clone(),
+            oversaturated_entries: oversaturated_entries.clone(),
+            adjusted_entries: adjusted_entries.clone(),
+            max_scale_bits: max_scale_bits.clone(),
         };
 
         // now, make the worker thread
@@ -2877,6 +3129,12 @@ where
         );
     }
 
+    if let Some(ref mut summary) = umi_sat_summary {
+        summary.n_oversaturated_entries = oversaturated_entries.load(Ordering::Relaxed);
+        summary.n_entries_adjusted = adjusted_entries.load(Ordering::Relaxed);
+        summary.max_scale_factor = f64::from_bits(max_scale_bits.load(Ordering::Relaxed));
+    }
+
     let meta_info = json!({
     "cmd" : quant_opts.cmdline,
     "version_str": quant_opts.version,
@@ -2891,6 +3149,7 @@ where
     "dump_eq" : dump_eq,
     "molecule_table" : molecule_table,
     "usa_mode" : usa_mode,
+    "umi_saturation_correction" : umi_sat_summary,
     "alt_resolved_cell_numbers" : *alt_res_cells.lock().unwrap(),
     "empty_resolved_cell_numbers" : *empty_resolved_cells.lock().unwrap(),
     "num_tiny_cell_resolved" : tiny_cell_resolved.len(),

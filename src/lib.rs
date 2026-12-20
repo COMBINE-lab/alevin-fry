@@ -9,6 +9,7 @@
 
 pub mod atac;
 pub mod barcode_correction;
+pub mod call_cells;
 pub mod cellfilter;
 pub mod cmd_parse_utils;
 pub mod collate;
@@ -21,10 +22,12 @@ pub mod em;
 pub mod eq_class;
 pub mod infer;
 pub mod knee_finding;
+pub mod lbf_deconv;
 mod matrix_market;
 pub mod molecules;
 pub mod multinomial;
 pub mod prog_opts;
 pub mod pugutils;
 pub mod quant;
+pub mod umi_saturation;
 pub mod utils;

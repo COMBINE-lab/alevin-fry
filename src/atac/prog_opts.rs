@@ -38,6 +38,7 @@ impl GenPermitListOpts<'_, '_, '_, '_, '_> {
                     confidence: self.cell_bc_confidence,
                     pseudocount: 1,
                 },
+                CellBarcodeCorrectionStrategy::MoleculeLbf => BarcodeResolution::MoleculeLbf,
             },
         }
     }

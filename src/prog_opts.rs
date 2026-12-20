@@ -18,6 +18,7 @@ use crate::barcode_correction::{
 };
 use crate::cellfilter::CellFilterMethod;
 use crate::quant::{ResolutionStrategy, SplicedAmbiguityModel};
+use crate::umi_saturation::UmiSaturationMode;
 
 use std::path::PathBuf;
 
@@ -51,6 +52,9 @@ pub struct QuantOpts<'a, 'b, 'c, 'd, 'e, 'f, 'g> {
     /// cr-like only: collapse UMIs within Hamming distance 1 of a higher-count UMI (same cell, same gene)
     #[builder(default = 0)]
     pub crlike_umi_edit: u32,
+    /// Short-UMI anisotropic cavity saturation inversion mode (`off`, `auto`, `on`).
+    #[builder(default)]
+    pub umi_saturation_mode: UmiSaturationMode,
     pub sa_model: SplicedAmbiguityModel,
     pub small_thresh: usize,
     pub large_graph_thresh: usize,
@@ -151,7 +155,9 @@ pub struct GenPermitListOpts<'a, 'b, 'c, 'd, 'e> {
 impl GenPermitListOpts<'_, '_, '_, '_, '_> {
     pub fn resolved_cell_neighborhood(&self, multi_barcode: bool) -> BarcodeNeighborhood {
         self.cell_bc_neighborhood.unwrap_or({
-            if multi_barcode || matches!(self.fmeth, CellFilterMethod::UnfilteredExternalList(_, _))
+            if multi_barcode
+                || matches!(self.fmeth, CellFilterMethod::UnfilteredExternalList(_, _))
+                || self.cell_bc_correction == CellBarcodeCorrectionStrategy::MoleculeLbf
             {
                 BarcodeNeighborhood::HammingOne
             } else {
@@ -167,6 +173,7 @@ impl GenPermitListOpts<'_, '_, '_, '_, '_> {
                 confidence: self.cell_bc_confidence,
                 pseudocount: 1,
             },
+            CellBarcodeCorrectionStrategy::MoleculeLbf => BarcodeResolution::MoleculeLbf,
         };
         CorrectionSpec {
             barcode_len,
@@ -231,6 +238,10 @@ pub enum CellBarcodeCorrectionStrategy {
     /// the total weight. This is Cell Ranger's posterior decision rule under
     /// uniform base qualities, applied to alevin-fry's retained candidates.
     Frequency,
+    /// Whitelist-free shared-`(target, UMI)` Log-Bayes-Factor deconvolution
+    /// (protects independent real edit-1 cells and rescues sequencing-error
+    /// children using shared molecule evidence).
+    MoleculeLbf,
 }
 
 impl std::fmt::Display for CellBarcodeCorrectionStrategy {
@@ -238,6 +249,7 @@ impl std::fmt::Display for CellBarcodeCorrectionStrategy {
         match self {
             Self::Unique => write!(f, "unique"),
             Self::Frequency => write!(f, "frequency"),
+            Self::MoleculeLbf => write!(f, "molecule-lbf"),
         }
     }
 }
