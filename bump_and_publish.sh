@@ -9,12 +9,15 @@ die() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./bump_and_publish.sh <version> [--publish] [--dry-run]
-  ./bump_and_publish.sh [--publish] [--dry-run] <version>
+  ./bump_and_publish.sh <version> [--publish] [--dry-run] [--allow-same-version]
+  ./bump_and_publish.sh [--publish] [--dry-run] [--allow-same-version] <version>
 
 Options:
   --publish  Publish the bumped version to crates.io after committing
   --dry-run  Show the mutating commands without changing files, commits, tags, pushes, or publishing
+  --allow-same-version  Proceed when the crate is already at <version>
+             (skips the bump edits and bump commit; check/tag/push/publish
+             still run). Use when the version was bumped ahead of release.
   -h, --help Show this help message
 EOF
 }
@@ -64,6 +67,7 @@ run_with_sanitized_manifest() {
 VERSION=""
 PUBLISH=false
 DRY_RUN=false
+ALLOW_SAME_VERSION=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -72,6 +76,9 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dry-run)
             DRY_RUN=true
+            ;;
+        --allow-same-version)
+            ALLOW_SAME_VERSION=true
             ;;
         -h|--help)
             usage
@@ -124,8 +131,14 @@ CURRENT_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_CARGO" | head -1)"
 CURRENT_DOCS_RELEASE="$(sed -n "s/^release = '\(.*\)'/\1/p" "$DOCS_CONF" | head -1)"
 [[ -n "$CURRENT_DOCS_RELEASE" ]] || die "could not determine current docs release from $DOCS_CONF"
 
+SAME_VERSION=false
 if [[ "$CURRENT_VERSION" == "$VERSION" ]]; then
-    die "crate version is already $VERSION"
+    if [[ "$ALLOW_SAME_VERSION" == true ]]; then
+        SAME_VERSION=true
+        echo "Crate already at $VERSION; skipping bump edits (--allow-same-version)"
+    else
+        die "crate version is already $VERSION (pass --allow-same-version to release it as-is)"
+    fi
 fi
 
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -179,32 +192,37 @@ cargo check --locked -q
 echo "Checking publishable sanitized manifest"
 run_with_sanitized_manifest cargo publish --dry-run --locked --allow-dirty
 
-echo
-echo "Updating $ROOT_CARGO"
-echo "  version: $CURRENT_VERSION -> $VERSION"
-echo "Updating $DOCS_CONF"
-echo "  release: $CURRENT_DOCS_RELEASE -> $VERSION"
+if [[ "$SAME_VERSION" == false ]]; then
+    echo
+    echo "Updating $ROOT_CARGO"
+    echo "  version: $CURRENT_VERSION -> $VERSION"
+    echo "Updating $DOCS_CONF"
+    echo "  release: $CURRENT_DOCS_RELEASE -> $VERSION"
 
-if [[ "$DRY_RUN" == false ]]; then
-    sed -i.bak "1,/^version = /s/^version = \".*\"/version = \"${VERSION}\"/" "$ROOT_CARGO"
-    rm -f "${ROOT_CARGO}.bak"
-    sed -i.bak "s/^release = '.*'/release = '${VERSION}'/" "$DOCS_CONF"
-    rm -f "${DOCS_CONF}.bak"
-fi
+    if [[ "$DRY_RUN" == false ]]; then
+        sed -i.bak "1,/^version = /s/^version = \".*\"/version = \"${VERSION}\"/" "$ROOT_CARGO"
+        rm -f "${ROOT_CARGO}.bak"
+        sed -i.bak "s/^release = '.*'/release = '${VERSION}'/" "$DOCS_CONF"
+        rm -f "${DOCS_CONF}.bak"
+    fi
 
-UPDATED_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_CARGO" | head -1)"
-UPDATED_DOCS_RELEASE="$(sed -n "s/^release = '\(.*\)'/\1/p" "$DOCS_CONF" | head -1)"
-if [[ "$DRY_RUN" == false ]]; then
-    [[ "$UPDATED_VERSION" == "$VERSION" ]] || die "crate version update failed"
-    [[ "$UPDATED_DOCS_RELEASE" == "$VERSION" ]] || die "docs release update failed"
+    UPDATED_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_CARGO" | head -1)"
+    UPDATED_DOCS_RELEASE="$(sed -n "s/^release = '\(.*\)'/\1/p" "$DOCS_CONF" | head -1)"
+    if [[ "$DRY_RUN" == false ]]; then
+        [[ "$UPDATED_VERSION" == "$VERSION" ]] || die "crate version update failed"
+        [[ "$UPDATED_DOCS_RELEASE" == "$VERSION" ]] || die "docs release update failed"
+    else
+        echo "Dry-run: would rewrite $ROOT_CARGO and $DOCS_CONF"
+    fi
+
+    run cargo check -q
+    run cargo check --locked -q
+    run git add "$ROOT_CARGO" "$LOCKFILE" "$DOCS_CONF"
+    run git commit -m "chore(release): bump alevin-fry to v${VERSION}"
 else
-    echo "Dry-run: would rewrite $ROOT_CARGO and $DOCS_CONF"
+    [[ "$CURRENT_DOCS_RELEASE" == "$VERSION" ]] || die "docs release in $DOCS_CONF is $CURRENT_DOCS_RELEASE, expected $VERSION"
+    echo "Skipping bump edits and commit (crate already at v${VERSION})"
 fi
-
-run cargo check -q
-run cargo check --locked -q
-run git add "$ROOT_CARGO" "$LOCKFILE" "$DOCS_CONF"
-run git commit -m "chore(release): bump alevin-fry to v${VERSION}"
 
 if [[ "$PUBLISH" == true ]]; then
     if [[ "$DRY_RUN" == true ]]; then
