@@ -6,6 +6,41 @@ Changelog for alevin-fry
 > releases 0.10.0 through 0.17.0 are not recorded here. See the git history and
 > the GitHub releases page for that range.
 
+## [0.21.0](https://github.com/COMBINE-lab/alevin-fry/compare/v0.20.0...v0.21.0) (2026-12-21)
+
+### Features
+
+* **Deterministic 3-axis joint cell caller (`call-cells`)**: upgraded the
+  default `alevin-fry call-cells` algorithm (`--method joint`) to combine a
+  bimodal-valley-gated Zipf depth partition, equal-barcode Good–Turing
+  ambient modeling, fractional-count-safe Dirichlet–Multinomial alpha MLE,
+  above-knee soup plateau pruning, and exact analytical Beta–Binomial DM NLL +
+  DM Bhattacharyya sub-knee rescue (zero RNG), fixing structureless null false
+  positives ([#222](https://github.com/COMBINE-lab/alevin-fry/issues/222),
+  [#223](https://github.com/COMBINE-lab/alevin-fry/pull/223)).
+* **Selectable `--method` and opt-in snRNA nuclear-fraction axis**: added
+  `--method <joint|emptydrops|zipf-bhatt>`, opt-in `--use-nuclear-fraction`
+  (incorporating USA `f_U = U/(S+U)` for snRNA soup pruning and sub-knee
+  cytoplasmic/mitochondrial debris filtering, while always reporting
+  `SplicedUMIs`, `UnsplicedUMIs`, and `NuclearFraction` in USA mode),
+  automatic per-sample stratification (`--no-per-sample`), and pre-filtered
+  input safeguards with `--force` override and diagnostic warning propagation
+  to `call_cells.json` ([#223](https://github.com/COMBINE-lab/alevin-fry/pull/223)).
+
+### Performance
+
+* **2.3–11.3x faster `call-cells`**: added probability histogram compression,
+  zero-`lgamma` recurrences in null-moment grids, a per-gene DM cache with
+  `c <= 3` fast paths, hoisted `c <= 1` MLE terms, parallel Stage 2/3
+  scoring, and monotonic streaming CSR MTX loading
+  ([#223](https://github.com/COMBINE-lab/alevin-fry/pull/223)).
+
+### Acknowledgements
+
+* Cell-calling design informed by EmptyDrops (Lun et al. 2019), DropletQC
+  (Muskovic & Powell 2021), and null-calibration analyses from
+  [VERNIER](https://github.com/openevidence/vernier).
+
 ## [0.20.0](https://github.com/COMBINE-lab/alevin-fry/compare/v0.19.0...v0.20.0) (2026-12-20)
 
 ### Features

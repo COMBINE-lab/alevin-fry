@@ -137,6 +137,7 @@ fn call_cells_usa_mtx_roundtrip_prunes_soup_and_rescues_small_cells() -> anyhow:
             num_threads: 2,
             ..Default::default()
         },
+        force: false,
         write_filtered_mtx: true,
         cmdline: "test",
         version: env!("CARGO_PKG_VERSION"),
@@ -145,6 +146,8 @@ fn call_cells_usa_mtx_roundtrip_prunes_soup_and_rescues_small_cells() -> anyhow:
 
     assert!(summary.n_pruned_soup >= 50, "summary={summary:?}");
     assert!(summary.n_rescued_ambient >= 20, "summary={summary:?}");
+    assert!(!summary.prefiltered_input_detected);
+    assert!(summary.warnings.is_empty());
 
     let called_bcs: Vec<String> = fs::read_to_string(out_dir.join("called_barcodes.txt"))?
         .lines()
@@ -164,6 +167,61 @@ fn call_cells_usa_mtx_roundtrip_prunes_soup_and_rescues_small_cells() -> anyhow:
     assert_eq!(filt_cols.len(), raw_cols); // Full USA columns preserved!
     assert!(out_dir.join("cell_calls.tsv").exists());
     assert!(out_dir.join("call_cells.json").exists());
+
+    // Verify pre-filtered permit-list safeguard: fails without --force, succeeds with --force
+    // and propagates diagnostic warnings into call_cells.json.
+    fs::write(
+        quant_dir.join("generate_permit_list.json"),
+        r#"{"permit-list-type": "filtered", "gpl_options": {"fmeth": "KneeFinding"}}"#,
+    )?;
+    let rejected_dir = tmp.path().join("rejected");
+    let err = run_call_cells(CallCellsOpts {
+        input_dir: &quant_dir,
+        output_dir: &rejected_dir,
+        config: CallCellsConfig {
+            num_threads: 2,
+            ..Default::default()
+        },
+        force: false,
+        write_filtered_mtx: false,
+        cmdline: "test",
+        version: env!("CARGO_PKG_VERSION"),
+        log: &log,
+    })
+    .expect_err("pre-filtered input must fail without --force");
+    let err_msg = format!("{err}");
+    assert!(
+        err_msg.contains("pre-filtered") && err_msg.contains("--force"),
+        "unexpected error message: {err_msg}"
+    );
+    assert!(!rejected_dir.exists());
+
+    let forced_dir = tmp.path().join("forced");
+    let forced_summary = run_call_cells(CallCellsOpts {
+        input_dir: &quant_dir,
+        output_dir: &forced_dir,
+        config: CallCellsConfig {
+            num_threads: 2,
+            ..Default::default()
+        },
+        force: true,
+        write_filtered_mtx: false,
+        cmdline: "test",
+        version: env!("CARGO_PKG_VERSION"),
+        log: &log,
+    })?;
+    assert!(forced_summary.prefiltered_input_detected);
+    assert!(!forced_summary.warnings.is_empty());
+    let json_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forced_dir.join("call_cells.json"))?)?;
+    assert_eq!(json_val["forced"], true);
+    assert_eq!(json_val["prefiltered_input_detected"], true);
+    assert!(
+        json_val["warnings"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected warnings in call_cells.json: {json_val}"
+    );
 
     Ok(())
 }
