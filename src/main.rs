@@ -423,7 +423,7 @@ fn main() -> anyhow::Result<()> {
     .arg(arg!(--"use-eds" "[DEPRECATED] EDS output has been removed").hide(true));
 
     let call_cells_app = Command::new("call-cells")
-        .about("Perform post-quantification ambient-aware cell calling (Zipf inflection + zero-RNG Poissonized Bhattacharyya soup pruning and EmptyDrops-style rescue)")
+        .about("Perform post-quantification ambient-aware cell calling (deterministic bimodal depth + Dirichlet-Multinomial compositional testing + optional USA nuclear fraction)")
         .version(version)
         .author(crate_authors)
         .arg(arg!(-i --"input-dir" <INPUTDIR> "input directory produced by `alevin-fry quant`")
@@ -432,20 +432,26 @@ fn main() -> anyhow::Result<()> {
         .arg(arg!(-o --"output-dir" <OUTPUTDIR> "output directory where cell_calls.tsv, called_barcodes.txt, and call_cells.json will be written")
             .required(true)
             .value_parser(value_parser!(PathBuf)))
-        .arg(arg!(-t --threads <THREADS> "number of threads for parallel Bhattacharyya null-grid evaluation")
+        .arg(arg!(-t --threads <THREADS> "number of threads for parallel null-grid evaluation")
             .value_parser(value_parser!(u32))
             .default_value(max_num_threads))
-        .arg(arg!(--fdr <FDR> "Benjamini-Hochberg FDR threshold for EmptyDrops-style sub-knee ambient-divergent rescue")
+        .arg(arg!(--method <METHOD> "cell-calling algorithm: joint (default), emptydrops, or zipf-bhatt (legacy v0.20.0)")
+            .value_parser(["joint", "emptydrops", "zipf-bhatt"])
+            .default_value("joint"))
+        .arg(arg!(--fdr <FDR> "Benjamini-Hochberg FDR threshold for ambient-divergent rescue")
             .value_parser(value_parser!(f64))
             .default_value("0.01"))
-        .arg(arg!(--"min-rescue-umis" <MINUMIS> "minimum UMI total for sub-knee rescue candidates")
+        .arg(arg!(--"min-rescue-umis" <MINUMIS> "minimum UMI total for rescue candidates")
             .value_parser(value_parser!(f64))
             .default_value("20"))
-        .arg(arg!(--"min-rescue-h2" <MINH2> "minimum excess Hellinger divergence from ambient RNA required for sub-knee rescue")
+        .arg(arg!(--"min-rescue-h2" <MINH2> "minimum excess Hellinger divergence from ambient RNA required for rescue")
             .value_parser(value_parser!(f64))
             .default_value("0.15"))
-        .arg(arg!(--"no-prune" "disable dual-reference Bhattacharyya ambient-soup plateau pruning"))
-        .arg(arg!(--"no-rescue" "disable sub-knee EmptyDrops-style ambient-divergent rescue"))
+        .arg(arg!(--"use-nuclear-fraction" "incorporate USA unspliced/(spliced+unspliced) nuclear fraction into snRNA soup pruning and sub-knee rescue (recommended for snRNA; requires USA-mode input)"))
+        .arg(arg!(--"no-per-sample" "disable automatic per-sample stratification on multi-sample (e.g. Flex) matrices"))
+        .arg(arg!(--"no-prune" "disable above-knee ambient-soup plateau pruning"))
+        .arg(arg!(--"no-rescue" "disable ambient-divergent rescue"))
+        .arg(arg!(--force "override pre-filtered input safeguards and run cell calling anyway (diagnostic warnings are still recorded in call_cells.json)"))
         .arg(arg!(--"write-filtered-mtx" "also write a filtered alevin/quants_mat.{mtx,rows,cols} containing only called cells"));
 
     let atac_app = atac_sub_commands(num_hardware_threads);
@@ -973,16 +979,24 @@ fn main() -> anyhow::Result<()> {
         let input_dir: &PathBuf = t.get_one("input-dir").unwrap();
         let output_dir: &PathBuf = t.get_one("output-dir").unwrap();
         let num_threads = (*t.get_one::<u32>("threads").unwrap()).max(1) as usize;
+        let method_str: &String = t.get_one("method").unwrap();
+        let method = alevin_fry::call_cells::CallCellsMethod::parse(method_str)?;
         let rescue_fdr = *t.get_one::<f64>("fdr").unwrap();
         let min_rescue_umis = *t.get_one::<f64>("min-rescue-umis").unwrap();
         let min_rescue_h2 = *t.get_one::<f64>("min-rescue-h2").unwrap();
+        let use_nuclear_fraction = t.get_flag("use-nuclear-fraction");
+        let per_sample = !t.get_flag("no-per-sample");
         let enable_prune = !t.get_flag("no-prune");
         let enable_rescue = !t.get_flag("no-rescue");
+        let force = t.get_flag("force");
         let write_filtered_mtx = t.get_flag("write-filtered-mtx");
 
         let config = alevin_fry::call_cells::CallCellsConfig {
+            method,
             enable_prune,
             enable_rescue,
+            use_nuclear_fraction,
+            per_sample,
             rescue_fdr,
             min_rescue_umis,
             min_rescue_h2,
@@ -992,6 +1006,7 @@ fn main() -> anyhow::Result<()> {
             input_dir,
             output_dir,
             config,
+            force,
             write_filtered_mtx,
             cmdline: &cmdline,
             version: VERSION,
