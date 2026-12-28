@@ -3152,7 +3152,7 @@ pub fn load_quant_csr(
         let val = parse_f32_fast(
             next_ascii_token(&buf, &mut pos).context("malformed MTX triplet (missing value)")?,
         )?;
-        if r1 >= 1 && r1 <= n_rows && c1 >= 1 && c1 <= raw_n_cols && val > 0.0 {
+        if r1 >= 1 && r1 <= n_rows && c1 >= 1 && c1 <= raw_n_cols && val.is_finite() && val > 0.0 {
             let r0 = r1 - 1;
             let c0 = c1 - 1;
             if usa_mode {
@@ -3357,10 +3357,45 @@ pub struct CallCellsOpts<'a> {
     pub log: &'a slog::Logger,
 }
 
+/// Inspect `quant.json` to detect whether UMI saturation correction modified
+/// matrix counts (`active == true && n_entries_adjusted > 0`).
+fn detect_active_umi_saturation(quant_dir: &Path) -> Option<(u64, f64)> {
+    let raw = fs::read_to_string(quant_dir.join("quant.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let sat = val.get("umi_saturation_correction")?;
+    let active = sat.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let n_adj = sat
+        .get("n_entries_adjusted")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if active && n_adj > 0 {
+        let max_sf = sat
+            .get("max_scale_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        Some((n_adj, max_sf))
+    } else {
+        None
+    }
+}
+
 /// Run the `alevin-fry call-cells` workflow on a quantified output directory.
 pub fn run_call_cells(opts: CallCellsOpts) -> anyhow::Result<CallCellsSummary> {
     let mut warnings: Vec<String> = Vec::new();
     let mut prefiltered_detected = false;
+
+    if let Some((n_adj, max_sf)) = detect_active_umi_saturation(opts.input_dir) {
+        let msg = format!(
+            "input directory '{}' contains UMI-saturation-adjusted counts \
+             ({n_adj} adjusted entries, max_scale_factor={max_sf:.3}); nonlinear \
+             post-saturation count inflation can distort compositional ambient tests \
+             on saturated droplets—prefer running `call-cells` on pre-saturation counts \
+             (quantified with `--umi-saturation-correction off`) when possible",
+            opts.input_dir.display()
+        );
+        warn!(opts.log, "{msg}");
+        warnings.push(msg);
+    }
 
     let (gpl_filter_method, is_explicit_prefiltered) = detect_gpl_filter_method(opts.input_dir);
     if is_explicit_prefiltered {

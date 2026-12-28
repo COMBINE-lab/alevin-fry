@@ -104,8 +104,96 @@ fn add_pug_edge(
     }
 }
 
+#[inline(always)]
+fn split_half_mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Flat linked-bucket split-half index for exact Hamming-1 (and Hamming-0) UMI
+/// neighbor queries (adapted from VERNIER `v0.9.11` `ParentIncidence`).
+///
+/// Any two `L`-base 2-bit-packed UMIs at Hamming distance 1 must match
+/// identically in either their low `floor(L/2)` bases or their high
+/// `ceil(L/2)` bases (and never both). Indexing each UMI under those 2 half
+/// keys in disjoint half-tables (`[0..half_cap)` for low-half,
+/// `[half_cap..2*half_cap)` for high-half) replaces `3 * L` HashMap probes
+/// (`36` for 12-bp UMIs) with 2 flat bucket scans and exact 2-bit popcount
+/// verification.
+struct SplitHalfUmiIndex {
+    half_bits: u32,
+    low_mask: u64,
+    half_cap: usize,
+    slot_mask: usize,
+    head: Vec<u32>,
+    /// Linked list nodes `(next_node_idx, payload_idx)`.
+    nodes: Vec<(u32, u32)>,
+}
+
+impl SplitHalfUmiIndex {
+    const NIL: u32 = u32::MAX;
+
+    fn build(umis: &[(u64, u32)], probe_len: usize) -> Self {
+        let half_bits = ((probe_len / 2) * 2) as u32;
+        let low_mask = (1u64 << half_bits) - 1;
+        let n = umis.len();
+        let half_cap = n.next_power_of_two().max(32);
+        let slot_mask = half_cap - 1;
+        let mut head = vec![Self::NIL; 2 * half_cap];
+        let mut nodes = Vec::with_capacity(2 * n);
+        for (i, &(u, _)) in umis.iter().enumerate() {
+            let s_lo = (split_half_mix(u & low_mask) as usize) & slot_mask;
+            let n_lo = nodes.len() as u32;
+            nodes.push((head[s_lo], i as u32));
+            head[s_lo] = n_lo;
+
+            let s_hi = half_cap | ((split_half_mix(u >> half_bits) as usize) & slot_mask);
+            let n_hi = nodes.len() as u32;
+            nodes.push((head[s_hi], i as u32));
+            head[s_hi] = n_hi;
+        }
+        Self {
+            half_bits,
+            low_mask,
+            half_cap,
+            slot_mask,
+            head,
+            nodes,
+        }
+    }
+
+    #[inline(always)]
+    fn slots(&self, u: u64) -> (usize, usize) {
+        (
+            (split_half_mix(u & self.low_mask) as usize) & self.slot_mask,
+            self.half_cap | ((split_half_mix(u >> self.half_bits) as usize) & self.slot_mask),
+        )
+    }
+
+    #[inline(always)]
+    fn for_each_in_slot(&self, slot: usize, mut f: impl FnMut(u32)) {
+        let mut cur = self.head[slot];
+        while cur != Self::NIL {
+            let (next, payload) = self.nodes[cur as usize];
+            f(payload);
+            cur = next;
+        }
+    }
+}
+
 type UmiIndexMap = HashMap<u64, u32, ahash::RandomState>;
 type LazyUmiIndexCache = HashMap<u32, Option<UmiIndexMap>, ahash::RandomState>;
+type LazySplitUmiCache = HashMap<u32, SplitHalfUmiIndex, ahash::RandomState>;
+
+/// Minimum active UMI width (in bases) for split-half 2-probe indexing.
+/// Below 8 bases (<= 3-bp half-word, <= 64 buckets), buckets can crowd on
+/// highly expressed genes, so short UMIs retain the `3L` HashMap path.
+const MIN_SPLIT_HALF_UMI_LEN: usize = 8;
+/// Crossover EC size above which split-half 2-probe indexing beats pairwise scans.
+const SPLIT_HALF_EC_THRESH: usize = 32;
 
 /// Lazily build and cache a `umi -> index` hash map for `eqid`.
 ///
@@ -190,7 +278,7 @@ pub fn extract_graph(
             graph.add_node((eqid as u32, xi as u32));
         }
     }
-    let probe_len: usize = if !pug_exact_umi && max_ec_len > 128 {
+    let probe_len: usize = if !pug_exact_umi && max_ec_len > SPLIT_HALF_EC_THRESH {
         let mut umi_or = 0u64;
         for eq in &eqmap.eqc_info {
             for &(umi, _) in &eq.umis {
@@ -205,15 +293,22 @@ pub fn extract_graph(
     } else {
         0
     };
-    // Crossover above which O(3L) hash probing beats brute-force popcount scans.
-    let hash_thresh: usize = (18 * probe_len).max(128);
+    let use_split_half = !pug_exact_umi && probe_len >= MIN_SPLIT_HALF_UMI_LEN;
+    // Crossover above which indexed probing beats brute-force popcount scans.
+    let hash_thresh: usize = if use_split_half {
+        SPLIT_HALF_EC_THRESH
+    } else {
+        (18 * probe_len).max(128)
+    };
     let can_hash = if pug_exact_umi {
         max_ec_len > 8
     } else {
         max_ec_len > hash_thresh
     };
-    // Zero-allocation sparse cache (allocated only if an EC triggers hashing).
+    // Zero-allocation sparse caches (allocated only if an EC triggers indexing).
     let mut ec_maps: LazyUmiIndexCache =
+        HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64));
+    let mut ec_splits: LazySplitUmiCache =
         HashMap::with_hasher(ahash::RandomState::with_seeds(2u64, 7u64, 1u64, 8u64));
 
     // for every equivalence class in this cell
@@ -250,6 +345,57 @@ pub fn extract_graph(
                         );
                     }
                 }
+            }
+        } else if use_split_half && u1.len() > hash_thresh {
+            let split_idx = ec_splits
+                .entry(eqid as u32)
+                .or_insert_with(|| SplitHalfUmiIndex::build(u1, probe_len));
+            for (xi, &(umi, cnt)) in u1.iter().enumerate() {
+                let (s_lo, s_hi) = split_idx.slots(umi);
+                split_idx.for_each_in_slot(s_lo, |xi2| {
+                    if (xi2 as usize) > xi {
+                        let (u2_val, cnt2) = u1[xi2 as usize];
+                        if u2_val == umi {
+                            zero_edit += 1;
+                            add_pug_edge(
+                                &mut graph,
+                                (eqid as u32, xi as u32),
+                                (eqid as u32, xi2),
+                                PugEdgeType::BiDirected,
+                                &mut _bidirected,
+                                &mut _unidirected,
+                            );
+                        } else if afutils::count_diff_2_bit_packed(umi, u2_val) == 1 {
+                            one_edit += 1;
+                            let et = one_edit_edge_direction(cnt, cnt2);
+                            add_pug_edge(
+                                &mut graph,
+                                (eqid as u32, xi as u32),
+                                (eqid as u32, xi2),
+                                et,
+                                &mut _bidirected,
+                                &mut _unidirected,
+                            );
+                        }
+                    }
+                });
+                split_idx.for_each_in_slot(s_hi, |xi2| {
+                    if (xi2 as usize) > xi {
+                        let (u2_val, cnt2) = u1[xi2 as usize];
+                        if u2_val != umi && afutils::count_diff_2_bit_packed(umi, u2_val) == 1 {
+                            one_edit += 1;
+                            let et = one_edit_edge_direction(cnt, cnt2);
+                            add_pug_edge(
+                                &mut graph,
+                                (eqid as u32, xi as u32),
+                                (eqid as u32, xi2),
+                                et,
+                                &mut _bidirected,
+                                &mut _unidirected,
+                            );
+                        }
+                    }
+                });
             }
         } else if u1.len() > hash_thresh
             && let Some(map) = get_or_build_umi_map(&mut ec_maps, eqid as u32, u1)
@@ -342,7 +488,80 @@ pub fn extract_graph(
                     } else {
                         (*eq2id, u2, eqid as u32, u1, true)
                     };
-                    if let Some(big_map) = get_or_build_umi_map(&mut ec_maps, big_eq, big_u) {
+                    if use_split_half {
+                        handled_by_hash = true;
+                        let big_split = ec_splits
+                            .entry(big_eq)
+                            .or_insert_with(|| SplitHalfUmiIndex::build(big_u, probe_len));
+                        for (si, &(umi, scnt)) in small_u.iter().enumerate() {
+                            let (s_lo, s_hi) = big_split.slots(umi);
+                            big_split.for_each_in_slot(s_lo, |bi| {
+                                let (bumi, bcnt) = big_u[bi as usize];
+                                if bumi == umi {
+                                    zero_edit += 1;
+                                    add_pug_edge(
+                                        &mut graph,
+                                        (small_eq, si as u32),
+                                        (big_eq, bi),
+                                        PugEdgeType::BiDirected,
+                                        &mut _bidirected,
+                                        &mut _unidirected,
+                                    );
+                                } else if afutils::count_diff_2_bit_packed(umi, bumi) == 1 {
+                                    one_edit += 1;
+                                    let (u_node, v_node, et) = if !swapped {
+                                        (
+                                            (small_eq, si as u32),
+                                            (big_eq, bi),
+                                            one_edit_edge_direction(scnt, bcnt),
+                                        )
+                                    } else {
+                                        (
+                                            (big_eq, bi),
+                                            (small_eq, si as u32),
+                                            one_edit_edge_direction(bcnt, scnt),
+                                        )
+                                    };
+                                    add_pug_edge(
+                                        &mut graph,
+                                        u_node,
+                                        v_node,
+                                        et,
+                                        &mut _bidirected,
+                                        &mut _unidirected,
+                                    );
+                                }
+                            });
+                            big_split.for_each_in_slot(s_hi, |bi| {
+                                let (bumi, bcnt) = big_u[bi as usize];
+                                if bumi != umi && afutils::count_diff_2_bit_packed(umi, bumi) == 1 {
+                                    one_edit += 1;
+                                    let (u_node, v_node, et) = if !swapped {
+                                        (
+                                            (small_eq, si as u32),
+                                            (big_eq, bi),
+                                            one_edit_edge_direction(scnt, bcnt),
+                                        )
+                                    } else {
+                                        (
+                                            (big_eq, bi),
+                                            (small_eq, si as u32),
+                                            one_edit_edge_direction(bcnt, scnt),
+                                        )
+                                    };
+                                    add_pug_edge(
+                                        &mut graph,
+                                        u_node,
+                                        v_node,
+                                        et,
+                                        &mut _bidirected,
+                                        &mut _unidirected,
+                                    );
+                                }
+                            });
+                        }
+                    } else if let Some(big_map) = get_or_build_umi_map(&mut ec_maps, big_eq, big_u)
+                    {
                         handled_by_hash = true;
                         for (si, &(umi, scnt)) in small_u.iter().enumerate() {
                             // 0-edit exact match
@@ -961,8 +1180,12 @@ pub struct CorrScratch {
     /// `(umi, gene, count)` triplets after dedup-summing, sorted by `(umi, gene)`.
     raw: Vec<(u64, u32, u32)>,
     /// `(umi, gene) -> index into `raw``. Built lazily — only when some gene
-    /// group is large enough to use the neighbour-enumeration probe.
+    /// group is large enough to use the `3L` probe on short UMIs (`umi_len < 8`).
     key_index: HashMap<(u64, u32), u32, RandomState>,
+    /// Reused per-gene split-half index buckets (`head`) for `umi_len >= 8`.
+    split_head: Vec<u32>,
+    /// Reused per-gene split-half index nodes `(next, raw_idx)` for `umi_len >= 8`.
+    split_nodes: Vec<(u32, u32)>,
     /// gene id -> dense bucket id, for the O(n) counting sort that groups
     /// `idx_by_gene` by gene.
     gene_slot: HashMap<u32, u32, RandomState>,
@@ -1063,12 +1286,16 @@ pub fn correct_umis_cellranger(
         "a UMI has bits set above 2*umi_len ({umi_len}); it is not packed to the declared length"
     );
     // Below this per-gene group size, all-pairs Hamming via 2-bit popcount beats
-    // probing the 3*umi_len bit-flip neighbourhood against the key index.
-    const SMALL_GENE_GROUP: usize = 64;
+    // indexed probing. Split-half (2 probes/UMI, `umi_len >= 8`) crosses over much
+    // earlier than `3 * umi_len` HashMap probing (`umi_len < 8`).
+    let use_split_half = (umi_len as usize) >= MIN_SPLIT_HALF_UMI_LEN;
+    let small_gene_group: usize = if use_split_half { 24 } else { 64 };
 
     let CorrScratch {
         raw,
         key_index,
+        split_head,
+        split_nodes,
         gene_slot,
         genes,
         counts,
@@ -1133,7 +1360,7 @@ pub fn correct_umis_cellranger(
     for b in 0..genes.len() {
         cursor[b] = acc;
         acc += counts[b];
-        if counts[b] as usize > SMALL_GENE_GROUP {
+        if counts[b] as usize > small_gene_group {
             any_large = true;
         }
     }
@@ -1145,15 +1372,18 @@ pub fn correct_umis_cellranger(
         cursor[b] += 1;
     }
 
-    // `key_index` is only needed for the large-group neighbour-enumeration
-    // probe; build it lazily. On Flex/scRNA every gene group is tiny, so this is
-    // skipped entirely and the small-group path tracks the winner's index.
-    if any_large {
+    // `key_index` is only needed for the `3L` fallback on short UMIs (`umi_len < 8`).
+    // For `umi_len >= 8`, each large gene group builds a tiny per-gene split-half
+    // arena in `split_head`/`split_nodes` without indexing the rest of the cell!
+    if any_large && !use_split_half {
         key_index.clear();
         for (i, &(u, g, _)) in raw.iter().enumerate() {
             key_index.insert((u, g), i as u32);
         }
     }
+
+    let half_bits = ((umi_len / 2) * 2).max(2);
+    let low_mask = (1u64 << half_bits) - 1;
 
     // step 1: per-gene correction; groups are contiguous in `idx_by_gene`, with
     // boundaries straight from the prefix offsets (single-UMI genes skipped).
@@ -1167,7 +1397,7 @@ pub fn correct_umis_cellranger(
             continue;
         }
         let g = genes[b];
-        if k <= SMALL_GENE_GROUP {
+        if k <= small_gene_group {
             // all-pairs Hamming-1 via 2-bit popcount (no hashing); the winner is
             // an in-group entry whose index we already know.
             for a in p..q {
@@ -1184,6 +1414,54 @@ pub fn correct_umis_cellranger(
                     if afutils::count_diff_2_bit_packed(ua, ub) == 1 && (cb, ub) > best {
                         best = (cb, ub);
                         best_idx = ib;
+                    }
+                }
+                if best_idx != ia {
+                    dest[ia] = best_idx as u32;
+                }
+            }
+        } else if use_split_half {
+            // Per-gene split-half 2-probe index (disjoint low/high half-tables,
+            // zero heap allocation across cells).
+            let half_cap = k.next_power_of_two().max(32);
+            let slot_mask = half_cap - 1;
+            split_head.clear();
+            split_head.resize(2 * half_cap, SplitHalfUmiIndex::NIL);
+            split_nodes.clear();
+            split_nodes.reserve(2 * k);
+            for a in p..q {
+                let ia = idx_by_gene[a];
+                let u = raw[ia as usize].0;
+                let s_lo = (split_half_mix(u & low_mask) as usize) & slot_mask;
+                let n_lo = split_nodes.len() as u32;
+                split_nodes.push((split_head[s_lo], ia));
+                split_head[s_lo] = n_lo;
+
+                let s_hi = half_cap | ((split_half_mix(u >> half_bits) as usize) & slot_mask);
+                let n_hi = split_nodes.len() as u32;
+                split_nodes.push((split_head[s_hi], ia));
+                split_head[s_hi] = n_hi;
+            }
+            for a in p..q {
+                let ia = idx_by_gene[a] as usize;
+                let (ua, _, ca) = raw[ia];
+                let mut best = (ca, ua);
+                let mut best_idx = ia;
+                let s_lo = (split_half_mix(ua & low_mask) as usize) & slot_mask;
+                let s_hi = half_cap | ((split_half_mix(ua >> half_bits) as usize) & slot_mask);
+                for slot in [s_lo, s_hi] {
+                    let mut cur = split_head[slot];
+                    while cur != SplitHalfUmiIndex::NIL {
+                        let (next, j_u32) = split_nodes[cur as usize];
+                        let j = j_u32 as usize;
+                        if j != ia {
+                            let (uj, _, cj) = raw[j];
+                            if afutils::count_diff_2_bit_packed(ua, uj) == 1 && (cj, uj) > best {
+                                best = (cj, uj);
+                                best_idx = j;
+                            }
+                        }
+                        cur = next;
                     }
                 }
                 if best_idx != ia {
@@ -2434,7 +2712,9 @@ mod umi_correction_optimization_tests {
                 }
             }
         }
-        // 100 distinct UMIs in one gene forces the >SMALL_GENE_GROUP path.
+        // 100 distinct UMIs in one gene forces the >SMALL_GENE_GROUP path:
+        // - umi_len=4 exercises the 3L HashMap fallback
+        // - umi_len=12 and umi_len=32 exercise the split-half 2-probe arena
         let big: Vec<(u64, u32, u32)> =
             (0u64..100).map(|u| (u, 0u32, (u as u32 % 5) + 1)).collect();
         for &drop in &[true, false] {
@@ -2442,7 +2722,37 @@ mod umi_correction_optimization_tests {
             correct_umis_cellranger(&mut opt, 4, drop, &mut scratch, None);
             let mut nai = big.clone();
             naive_correct(&mut nai, 4, drop);
-            assert_eq!(opt, nai, "large-group mismatch drop={drop}");
+            assert_eq!(opt, nai, "large-group mismatch umi_len=4 drop={drop}");
+        }
+        for &umi_len in &[8u32, 12, 32] {
+            let mask = if umi_len == 32 {
+                u64::MAX
+            } else {
+                (1u64 << (2 * umi_len)) - 1
+            };
+            let mut clustered: Vec<(u64, u32, u32)> = Vec::with_capacity(140);
+            let anchors: Vec<u64> = (0..12).map(|_| rng() & mask).collect();
+            for _ in 0..140 {
+                let base = anchors[(rng() as usize) % anchors.len()];
+                let u = if rng() % 3 != 0 {
+                    let pos = (rng() as u32) % umi_len;
+                    let flip = 1 + (rng() % 3);
+                    base ^ (flip << (2 * pos))
+                } else {
+                    rng() & mask
+                };
+                clustered.push((u, (rng() % 2) as u32, (rng() % 6 + 1) as u32));
+            }
+            for &drop in &[true, false] {
+                let mut opt = clustered.clone();
+                correct_umis_cellranger(&mut opt, umi_len, drop, &mut scratch, None);
+                let mut nai = clustered.clone();
+                naive_correct(&mut nai, umi_len, drop);
+                assert_eq!(
+                    opt, nai,
+                    "split-half large-group mismatch umi_len={umi_len} drop={drop}"
+                );
+            }
         }
     }
 
@@ -2693,11 +3003,19 @@ mod extract_graph_tests {
         };
 
         // Test short, medium, and long UMI bit-widths, including ECs both below
-        // and well above the hash-probing crossover threshold.
-        for &(umi_len, n_large, n_small) in
-            &[(4u32, 180usize, 15usize), (10, 260, 25), (16, 340, 10)]
-        {
-            let mask = (1u64 << (2 * umi_len)) - 1;
+        // and well above the split-half / hash-probing crossover thresholds.
+        for &(umi_len, n_large, n_small) in &[
+            (4u32, 180usize, 15usize),
+            (8, 120, 20),
+            (10, 260, 25),
+            (16, 340, 10),
+            (32, 120, 15),
+        ] {
+            let mask = if umi_len == 32 {
+                u64::MAX
+            } else {
+                (1u64 << (2 * umi_len)) - 1
+            };
             // Generate UMIs with clustered 1-edit neighbors so edges are dense.
             let mut gen_ec_umis = |n: usize| -> Vec<(u64, u32)> {
                 let mut set = BTreeSet::new();

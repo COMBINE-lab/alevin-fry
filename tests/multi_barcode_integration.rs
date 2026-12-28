@@ -715,6 +715,122 @@ fn filtered_multi_metadata_preserves_exact_reads_and_plan_is_thread_invariant() 
     assert_eq!(plan_bytes[0], plan_bytes[1]);
 }
 
+/// Run `generate-permit-list` on a two-sample synthetic RAD, returning the
+/// scratch directory along with its `rad` and permit-list output directories.
+fn two_sample_permit_list() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use alevin_fry::cellfilter::{CellFilterMethod, generate_permit_list};
+    use alevin_fry::prog_opts::{GenPermitListOpts, SampleCorrectionMode};
+    use bio_types::strand::Strand;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rad_dir = tmp.path().join("rad");
+    std::fs::create_dir_all(&rad_dir).unwrap();
+    let output_dir = tmp.path().join("output");
+
+    let sample_bcs = vec![
+        make_packed_bc(100, SAMPLE_BC_LEN),
+        make_packed_bc(200, SAMPLE_BC_LEN),
+    ];
+    let sample_entries = [("sample_a", sample_bcs[0]), ("sample_b", sample_bcs[1])];
+    create_synthetic_multi_bc_rad_with_shared_cells(
+        &rad_dir.join("map.rad"),
+        sample_bcs.len(),
+        4,
+        8,
+        &sample_bcs,
+        true,
+    )
+    .unwrap();
+    let sample_list_path = tmp.path().join("sample_barcodes.tsv");
+    write_named_sample_bc_list(&sample_list_path, &sample_entries, SAMPLE_BC_LEN).unwrap();
+
+    let log = make_test_logger();
+    let gpl_opts = GenPermitListOpts::builder()
+        .input_dir(&rad_dir)
+        .output_dir(&output_dir)
+        .fmeth(CellFilterMethod::ForceCells(4))
+        .expected_ori(Strand::Unknown)
+        .version(TEST_VERSION)
+        .threads(2)
+        .velo_mode(false)
+        .cmdline("test")
+        .log(&log)
+        .sample_bc_list(Some(sample_list_path))
+        .sample_names(None)
+        .sample_correction_mode(SampleCorrectionMode::Exact)
+        .build();
+    generate_permit_list(gpl_opts).unwrap();
+    (tmp, rad_dir, output_dir)
+}
+
+/// Collate a permit-list directory that is expected to be rejected, returning
+/// the error message.
+fn collate_error(output_dir: &Path, rad_dir: &Path) -> String {
+    let err = alevin_fry::collate::collate(
+        output_dir.to_path_buf(),
+        rad_dir,
+        2,
+        1_000,
+        ChunkCodec::None,
+        "test",
+        TEST_VERSION,
+        &make_test_logger(),
+    )
+    .expect_err("collate should reject this permit-list directory");
+    format!("{err:#}")
+}
+
+#[test]
+fn test_multi_bc_collate_rejects_missing_sample_permit_freq() {
+    let (_tmp, rad_dir, output_dir) = two_sample_permit_list();
+    let freq_path = output_dir.join("sample_sample_b").join("permit_freq.bin");
+    std::fs::remove_file(&freq_path).unwrap();
+
+    let message = collate_error(&output_dir, &rad_dir);
+    assert!(
+        message.contains(&freq_path.display().to_string()),
+        "error should name the missing file: {message}"
+    );
+}
+
+#[test]
+fn test_multi_bc_collate_rejects_permit_list_with_no_cells() {
+    let (_tmp, rad_dir, output_dir) = two_sample_permit_list();
+    // What generate-permit-list records when it skips every sample: zero cells
+    // and no per-sample permit files.
+    let info_path = output_dir.join("sample_info.json");
+    let mut info: serde_json::Value =
+        serde_json::from_reader(File::open(&info_path).unwrap()).unwrap();
+    for sample in info["samples"].as_array_mut().unwrap() {
+        sample["num_cells"] = 0.into();
+        let name = sample["name"].as_str().unwrap();
+        std::fs::remove_dir_all(output_dir.join(format!("sample_{name}"))).unwrap();
+    }
+    serde_json::to_writer(File::create(&info_path).unwrap(), &info).unwrap();
+
+    let message = collate_error(&output_dir, &rad_dir);
+    assert!(
+        message.contains("no cell barcodes") && message.contains(&output_dir.display().to_string()),
+        "error should say which directory holds no cells: {message}"
+    );
+}
+
+#[test]
+fn test_multi_bc_collate_rejects_newer_sample_permit_freq_version() {
+    let (_tmp, rad_dir, output_dir) = two_sample_permit_list();
+    let freq_path = output_dir.join("sample_sample_a").join("permit_freq.bin");
+    let mut bytes = std::fs::read(&freq_path).unwrap();
+    let newer = 2_u64; // one past the current permit file version
+    bytes[..8].copy_from_slice(&newer.to_le_bytes());
+    std::fs::write(&freq_path, bytes).unwrap();
+
+    let message = collate_error(&output_dir, &rad_dir);
+    assert!(
+        message.contains(&format!("version {newer}")),
+        "error should report the unsupported version: {message}"
+    );
+}
+
 #[test]
 fn test_multi_bc_collate_and_quant_preserve_sample_cell_identity() {
     use alevin_fry::cellfilter::{CellFilterMethod, generate_permit_list};

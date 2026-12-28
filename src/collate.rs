@@ -2108,7 +2108,7 @@ where
 
     // cell_bc_len is passed in from the caller (extracted from the RAD file tags)
 
-    for (sample_idx, _entry) in sample_entries.iter().enumerate() {
+    for (sample_idx, entry) in sample_entries.iter().enumerate() {
         let sample_name = &sample_names[sample_idx];
         let sample_dir = parent.join(format!("sample_{}", sample_name));
 
@@ -2119,6 +2119,15 @@ where
             // Read header: version (u64) + bc_len (u64)
             let mut hdr_buf = [0u8; 16];
             freq_reader.read_exact(&mut hdr_buf)?;
+            let freq_file_version = hdr_buf.pread::<u64>(0)?;
+            if freq_file_version > afconst::PERMIT_FILE_VER {
+                return Err(anyhow!(
+                    "{} has version {}, but this version of alevin-fry requires version {}",
+                    freq_path.display(),
+                    freq_file_version,
+                    afconst::PERMIT_FILE_VER
+                ));
+            }
             let _bc_len_from_file = hdr_buf.pread::<u64>(8).unwrap_or(16) as u32;
             let freq_map: HashMap<u64, u64> = bincode::deserialize_from(freq_reader)
                 .map_err(|e| anyhow!("couldn't deserialize {}: {}", freq_path.display(), e))?;
@@ -2140,10 +2149,24 @@ where
             }
 
             per_sample_valid_bcs.push(valid_bcs);
-        } else {
-            debug!(log, "Sample '{}': no permit freq (no reads)", sample_name);
+        } else if entry["num_cells"].as_u64() == Some(0) {
+            // generate-permit-list writes no permit files for a skipped sample
+            debug!(log, "Sample '{}': no permit freq (no cells)", sample_name);
             per_sample_valid_bcs.push(Vec::new());
+        } else {
+            return Err(anyhow!(
+                "sample_info.json does not record sample '{}' as empty, but {} does not exist. Please rerun alevin-fry generate-permit-list.",
+                sample_name,
+                freq_path.display()
+            ));
         }
+    }
+
+    if all_cell_freqs.is_empty() {
+        return Err(anyhow!(
+            "found no cell barcodes for any sample in {}. Check the generate-permit-list log and rerun it.",
+            parent.display()
+        ));
     }
 
     // Sort cell frequencies: group by sample_idx first, then by frequency descending
