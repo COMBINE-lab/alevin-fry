@@ -6,6 +6,49 @@ Changelog for alevin-fry
 > releases 0.10.0 through 0.17.0 are not recorded here. See the git history and
 > the GitHub releases page for that range.
 
+## [0.21.1](https://github.com/COMBINE-lab/alevin-fry/compare/v0.21.0...v0.21.1) (2026-12-28)
+
+### Bug Fixes
+
+* **Incomplete multi-barcode permit-list validation in `collate`**: reject
+  multi-barcode permit-list directories missing a per-sample
+  `permit_freq.bin` unless `sample_info.json` records zero cells for that
+  sample, fail early when no sample has any cells, and validate the permit
+  file version consistently with the single-barcode path
+  ([#191](https://github.com/COMBINE-lab/alevin-fry/issues/191),
+  [#225](https://github.com/COMBINE-lab/alevin-fry/pull/225), contributed by
+  Rami Abdelrazzaq).
+* **Active UMI-saturation warning & non-finite MTX guard in `call-cells`**:
+  detect active `umi_saturation_correction` in `quant.json`
+  (`active && n_entries_adjusted > 0`), emit a diagnostic warning and record
+  it in `call_cells.json`, and guard `val.is_finite() && val > 0.0` while
+  loading MTX entries ([#226](https://github.com/COMBINE-lab/alevin-fry/pull/226)).
+
+### Improvements & Performance
+
+* **Zero-tuning-knob per-gene union-collision LBF (`generate-permit-list`)**:
+  replaced the uniform-gene collision assumption and hardcoded `-1.5`
+  non-overlap penalty in `--cell-bc-correction molecule-lbf` with a per-target
+  union-collision law driven by each parent's empirical duplication rate and
+  Bloom-filtered per-target molecule counts, protecting independent edit-1
+  cells from chimeric merges on highly expressed genes under short UMIs while
+  calibrating shallow- vs. deep-PCR error children
+  ([#226](https://github.com/COMBINE-lab/alevin-fry/pull/226)).
+* **Split-half 2-probe UMI index (`quant`)**: added a disjoint low/high
+  half-table flat linked-bucket UMI index for `umi_len >= 8` in both
+  `extract_graph` (`EC > 32`) and `correct_umis_cellranger` (per-gene groups
+  `> 24`, reusing per-worker buffers across cells), delivering 8–13%
+  end-to-end 16-thread wall-time reductions on real PBMC/snRNA `parsimony`
+  and `cr-like --umi-edit-dist 1` workloads with bit-exact output parity
+  ([#226](https://github.com/COMBINE-lab/alevin-fry/pull/226)).
+
+### Acknowledgements
+
+* Per-gene union-collision LBF formulation, split-half `ParentIncidence` UMI
+  indexing, and pre-saturation cell-calling safeguards adapted from
+  [VERNIER](https://github.com/openevidence/vernier) `v0.9.11`–`v0.9.12`
+  (Alexander Tarashansky, OpenEvidence).
+
 ## [0.21.0](https://github.com/COMBINE-lab/alevin-fry/compare/v0.20.0...v0.21.0) (2026-12-21)
 
 ### Features
