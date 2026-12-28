@@ -223,5 +223,45 @@ fn call_cells_usa_mtx_roundtrip_prunes_soup_and_rescues_small_cells() -> anyhow:
         "expected warnings in call_cells.json: {json_val}"
     );
 
+    // Verify active UMI-saturation warning propagation + non-finite MTX guard.
+    fs::remove_file(quant_dir.join("generate_permit_list.json"))?;
+    fs::write(
+        quant_dir.join("quant.json"),
+        r#"{"usa_mode": true, "num_genes": 450, "umi_saturation_correction": {"active": true, "n_entries_adjusted": 42, "max_scale_factor": 1.35}}"#,
+    )?;
+    {
+        let mut f = File::create(alevin_dir.join("quants_mat.mtx"))?;
+        writeln!(f, "%%MatrixMarket matrix coordinate real general")?;
+        writeln!(f, "{} {} {}", barcodes.len(), raw_cols, triplets.len() + 2)?;
+        writeln!(f, "1 1 inf")?;
+        writeln!(f, "1 2 NaN")?;
+        for (r, c, v) in &triplets {
+            writeln!(f, "{r} {c} {v}")?;
+        }
+    }
+    let sat_dir = tmp.path().join("sat_warn");
+    let sat_summary = run_call_cells(CallCellsOpts {
+        input_dir: &quant_dir,
+        output_dir: &sat_dir,
+        config: CallCellsConfig {
+            num_threads: 2,
+            ..Default::default()
+        },
+        force: false,
+        write_filtered_mtx: false,
+        cmdline: "test",
+        version: env!("CARGO_PKG_VERSION"),
+        log: &log,
+    })?;
+    assert_eq!(sat_summary.n_cells_called, summary.n_cells_called);
+    assert!(
+        sat_summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("UMI-saturation-adjusted") && w.contains("1.350")),
+        "expected UMI saturation warning, got: {:?}",
+        sat_summary.warnings
+    );
+
     Ok(())
 }
